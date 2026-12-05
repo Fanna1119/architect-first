@@ -1,0 +1,12 @@
+{
+  "name": "architect-first",
+  "owner": { "name": "architect-first" },
+  "description": "The architect-first skill for Claude Code",
+  "plugins": [
+    {
+      "name": "architect-first",
+      "source": "./skill",
+      "description": "Specification-first development: approved architecture and contracts before implementation. TypeScript and Rust; needs Bun."
+    }
+  ]
+}

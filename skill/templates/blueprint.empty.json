@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "project": {
+    "name": "",
+    "summary": ""
+  },
+  "config": {
+    "language": "typescript",
+    "srcRoot": "src",
+    "testFramework": "bun",
+    "importExtension": "",
+    "layers": [
+      "infrastructure",
+      "domain",
+      "feature",
+      "app"
+    ],
+    "allowSameLayerDeps": true,
+    "commands": {
+      "typecheck": "bunx tsc --noEmit",
+      "test": "bun test"
+    }
+  },
+  "modules": [],
+  "libraries": []
+}

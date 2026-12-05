@@ -1,0 +1,329 @@
+{
+  "version": 1,
+  "project": {
+    "name": "todo-app",
+    "summary": "Reference example only: a minimal to-do list showing layers, dependency injection, a port with an implementation, and a composition root. Not a template to copy into projects."
+  },
+  "config": {
+    "language": "rust",
+    "srcRoot": "src",
+    "moduleDirCase": "snake",
+    "layers": [
+      "infrastructure",
+      "domain",
+      "feature",
+      "app"
+    ],
+    "allowSameLayerDeps": true,
+    "commands": {
+      "typecheck": "cargo check --all-targets",
+      "test": "cargo test"
+    }
+  },
+  "modules": [
+    {
+      "id": "events",
+      "layer": "infrastructure",
+      "status": "approved",
+      "responsibility": "Synchronous in-process event dispatcher.",
+      "types": [
+        {
+          "name": "EventPayload",
+          "definition": "std::sync::Arc<dyn std::any::Any + Send + Sync>",
+          "doc": "Any event value; consumers downcast to the emitting module's events enum"
+        },
+        {
+          "name": "EventHandler",
+          "definition": "std::sync::Arc<dyn Fn(&EventPayload) + Send + Sync>"
+        }
+      ],
+      "api": [
+        {
+          "name": "on",
+          "signature": "(event: &str, handler: EventHandler)",
+          "doc": "Subscribe a handler to an event name",
+          "behaviors": [
+            "handler receives payload of emitted event",
+            "handlers run in subscription order"
+          ]
+        },
+        {
+          "name": "emit",
+          "signature": "(event: &str, payload: EventPayload)",
+          "doc": "Deliver payload to all handlers in subscription order",
+          "behaviors": [
+            "calls every handler subscribed to the event",
+            "emitting with no handlers is a no-op"
+          ]
+        }
+      ],
+      "invariants": []
+    },
+    {
+      "id": "clock",
+      "layer": "infrastructure",
+      "status": "approved",
+      "responsibility": "Source of the current time, so time-dependent logic stays testable.",
+      "api": [
+        {
+          "name": "now",
+          "signature": "() -> std::time::SystemTime",
+          "doc": "Current time",
+          "behaviors": [
+            "returns the current time"
+          ]
+        }
+      ],
+      "invariants": []
+    },
+    {
+      "id": "task",
+      "layer": "domain",
+      "kind": "library",
+      "status": "approved",
+      "responsibility": "The Task value type and its pure state transitions.",
+      "types": [
+        {
+          "name": "TaskId",
+          "definition": "#[derive(Debug, Clone, PartialEq, Eq, Hash)] struct(String)"
+        },
+        {
+          "name": "TaskStatus",
+          "definition": "#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum { Open, Done }"
+        },
+        {
+          "name": "Task",
+          "definition": "struct { id: TaskId, title: String, status: TaskStatus, created_at: std::time::SystemTime, completed_at: Option<std::time::SystemTime> }"
+        }
+      ],
+      "errors": [
+        {
+          "name": "InvalidTitleError",
+          "doc": "Title is empty or only whitespace"
+        },
+        {
+          "name": "TaskAlreadyDoneError",
+          "doc": "Completing a task that is already done"
+        }
+      ],
+      "api": [
+        {
+          "name": "new_task",
+          "signature": "(id: TaskId, title: &str, now: std::time::SystemTime) -> Result<Task, InvalidTitleError>",
+          "doc": "Construct an open task",
+          "behaviors": [
+            "trims the title",
+            "rejects an empty title with InvalidTitleError",
+            "starts with status Open and completed_at None"
+          ],
+          "throws": [
+            "InvalidTitleError"
+          ]
+        },
+        {
+          "name": "complete_task",
+          "signature": "(task: &Task, now: std::time::SystemTime) -> Result<Task, TaskAlreadyDoneError>",
+          "doc": "Return a done copy of the task",
+          "behaviors": [
+            "sets status done and completed_at to now",
+            "returns TaskAlreadyDoneError if already done",
+            "does not mutate the input"
+          ],
+          "throws": [
+            "TaskAlreadyDoneError"
+          ]
+        }
+      ],
+      "invariants": [
+        "title is never empty",
+        "completed_at is set if and only if status is done"
+      ]
+    },
+    {
+      "id": "task-store",
+      "layer": "domain",
+      "kind": "port",
+      "status": "approved",
+      "responsibility": "Persistence the to-do feature needs, independent of any storage technology.",
+      "dependsOn": [
+        "task"
+      ],
+      "api": [
+        {
+          "name": "next_id",
+          "signature": "() -> TaskId",
+          "doc": "Allocate a new unique task id",
+          "behaviors": [
+            "returns a different id on every call"
+          ]
+        },
+        {
+          "name": "save",
+          "signature": "(task: Task)",
+          "doc": "Insert or replace a task by id",
+          "behaviors": [
+            "a saved task can be read back with get",
+            "saving an existing id replaces it"
+          ]
+        },
+        {
+          "name": "get",
+          "signature": "(id: &TaskId) -> Option<Task>",
+          "doc": "Read a task by id",
+          "behaviors": [
+            "returns None for an unknown id"
+          ]
+        },
+        {
+          "name": "list",
+          "signature": "() -> Vec<Task>",
+          "doc": "All tasks in insertion order",
+          "behaviors": [
+            "returns tasks in insertion order"
+          ]
+        }
+      ],
+      "invariants": []
+    },
+    {
+      "id": "todo-list",
+      "layer": "feature",
+      "status": "approved",
+      "responsibility": "Add, complete and list tasks.",
+      "dependsOn": [
+        "events",
+        "clock",
+        "task-store",
+        "task"
+      ],
+      "types": [
+        {
+          "name": "AddTaskInput",
+          "definition": "struct { title: String }"
+        },
+        {
+          "name": "ListFilter",
+          "definition": "#[derive(Debug, Clone, Default, PartialEq)] struct { status: Option<TaskStatus> }"
+        },
+        {
+          "name": "CompleteTaskError",
+          "definition": "#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum { NotFound(TaskNotFoundError), AlreadyDone(TaskAlreadyDoneError) }",
+          "doc": "Why complete() failed"
+        }
+      ],
+      "errors": [
+        {
+          "name": "TaskNotFoundError"
+        }
+      ],
+      "events": [
+        {
+          "name": "task.added",
+          "payload": "{ task: Task }"
+        },
+        {
+          "name": "task.completed",
+          "payload": "{ task: Task }"
+        }
+      ],
+      "api": [
+        {
+          "name": "add",
+          "signature": "(input: AddTaskInput) -> Result<Task, InvalidTitleError>",
+          "doc": "Create and store a new open task",
+          "behaviors": [
+            "returns the stored task with a fresh id",
+            "emits task.added"
+          ],
+          "throws": [
+            "InvalidTitleError"
+          ]
+        },
+        {
+          "name": "get_by_id",
+          "signature": "(id: &TaskId) -> Option<Task>",
+          "doc": "Return the task, if any",
+          "behaviors": [
+            "returns None for an unknown id"
+          ]
+        },
+        {
+          "name": "complete",
+          "signature": "(id: &TaskId) -> Result<Task, CompleteTaskError>",
+          "doc": "Mark a task done",
+          "behaviors": [
+            "sets status done",
+            "emits task.completed",
+            "returns NotFound for an unknown id"
+          ],
+          "throws": [
+            "TaskNotFoundError",
+            "TaskAlreadyDoneError"
+          ]
+        },
+        {
+          "name": "list",
+          "signature": "(filter: ListFilter) -> Vec<Task>",
+          "doc": "List tasks, oldest first",
+          "behaviors": [
+            "returns all tasks without a filter",
+            "filters by status"
+          ]
+        }
+      ],
+      "invariants": [
+        "task ids are unique within the list"
+      ],
+      "uses": {
+        "events": [
+          "emit"
+        ]
+      }
+    },
+    {
+      "id": "task-store-memory",
+      "layer": "app",
+      "status": "approved",
+      "implements": "task-store",
+      "responsibility": "In-memory task-store for tests, demos and local development.",
+      "dependsOn": [
+        "task-store",
+        "task"
+      ],
+      "invariants": []
+    },
+    {
+      "id": "app",
+      "layer": "app",
+      "kind": "composition",
+      "status": "approved",
+      "responsibility": "Wire the to-do application with in-memory storage.",
+      "dependsOn": [
+        "events",
+        "clock",
+        "task-store-memory",
+        "todo-list"
+      ],
+      "bindings": {
+        "task-store": "task-store-memory"
+      },
+      "invariants": []
+    }
+  ],
+  "flows": [
+    {
+      "id": "add-and-complete",
+      "title": "User adds a task and completes it",
+      "steps": [
+        "add a task titled \"Buy milk\"",
+        "complete it",
+        "listing tasks with status Done shows it, with its completion time set"
+      ],
+      "modules": [
+        "todo-list",
+        "task-store-memory",
+        "app"
+      ]
+    }
+  ]
+}

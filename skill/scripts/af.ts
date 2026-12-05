@@ -1,0 +1,903 @@
+#!/usr/bin/env bun
+/**
+ * architect-first CLI — deterministic work so the LLM doesn't spend tokens on it.
+ * Usage: bun af.ts <command> [args] [--root <dir>]
+ */
+import { join, relative } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import {
+  ARCH_DIR,
+  BLUEPRINT_FILE,
+  type Blueprint,
+  camel,
+  type Module,
+  findRoot,
+  apiOf,
+  compositionPlan,
+  contractHash,
+  getModule,
+  injectedDeps,
+  kindOf,
+  loadBlueprint,
+  modulePath,
+  pascal,
+  saveBlueprint,
+  testGroups,
+  topoOrder,
+} from "./lib/blueprint";
+import { ADAPTERS, adapterFor, findAdapter } from "./lib/languages";
+import { ADAPTER_TODO, isAdapterId, registerAdapter, renderAdapterSkeleton } from "./lib/languages/skeleton";
+import { bar, boundaryCheck, flowStats, projectProgress, generatedDrift, moduleStats, projectFileStates, sideEffectCheck, subscriptionCheck } from "./lib/inspect";
+import { moduleFiles, validate } from "./lib/project";
+import { type Registry, formatRow, judge, packageInfo, searchPackages } from "./lib/libs";
+import { normPkg } from "./lib/blueprint";
+
+const HELP = `architect-first (af)
+
+  init [name] [--language <id>]   (language auto-detected from tsconfig.json/package.json, Cargo.toml…)
+                              create .architect/ with blueprint, requirements, decisions
+  languages                   list available language adapters
+  languages new <id> --ext <ext> [--detect file,file]
+                              start an adapter for a new language: a compiling skeleton in
+                              scripts/lib/languages/<id>.ts, registered, plus the next steps
+  validate                    check blueprint: schema, layers, cycles, cross-module refs
+  approve [id...]             approve the given modules, or every draft module (prints which);
+                              records approvedAt + a contract hash so verify can spot later changes
+  reopen <id...> [--reason "…"]
+                              approved → draft for a contract change; --reason appends a decision
+                              entry, otherwise the latest decisions.md entry must name the modules
+  scaffold [id...] [--dry-run] [--include-drafts]
+                              generate contract (always), impl/index/test (if missing)
+  status                      per-module progress from code (stubs, test todos), plus the progress bars
+  progress [--line]           progress bars and overall percentage; --line prints one line (for a status line)
+  next                        modules whose dependencies are done — implement these next
+  context <id>                minimal implementation brief for one module
+  verify [--run]              validate + contract drift + import boundaries (+ typecheck/tests)
+  libs search <query…> [--limit n]
+                              find candidate packages in the registry, with health evidence
+  libs check <pkg…>           stars, last release, downloads, license, archived/deprecated + verdict
+  libs add <pkg> --purpose "…" [--modules a,b] [--force]
+                              record an approved library (with evidence) and allow modules to import it
+  libs audit [--update]       re-check every declared library (refresh evidence with --update)
+                              (--registry npm|crates works without a blueprint)
+  Blueprint edits (validated before saving; approved modules must be reopened first):
+  module add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]
+  api add <module> <name> --sig "…" --doc "…" [--behavior "…"]… [--throws E]…
+  type add <module> <Name> --def "…" [--doc "…"]
+  error add <module> <Name> [--doc "…"]
+  event add <module> <name> [--payload "…"] [--doc "…"]
+  invariant add <module> "…"
+  dep add <module> <dep…>
+  subscribe add <module> <event> --from <module> [--doc "…"]
+  flow add <id> --title "…" [--step "…"]… [--modules a,b]
+
+  graph [--mermaid]           dependency order (or mermaid diagram)
+  docs                        write .architect/ARCHITECTURE.md (generated view)
+
+  --root <dir>                project root (default: nearest dir containing .architect/)
+`;
+
+const argv = process.argv.slice(2);
+const flag = (name: string) => {
+  const i = argv.indexOf(name);
+  if (i < 0) return false;
+  argv.splice(i, 1);
+  return true;
+};
+const option = (name: string) => {
+  const i = argv.indexOf(name);
+  if (i < 0) return undefined;
+  const v = argv[i + 1];
+  argv.splice(i, 2);
+  return v;
+};
+
+const rootOpt = option("--root");
+const registryOpt = option("--registry");
+const limitOpt = option("--limit");
+const purposeOpt = option("--purpose");
+const modulesOpt = option("--modules");
+const languageOpt = option("--language");
+const reasonOpt = option("--reason");
+const extOpt = option("--ext");
+const detectOpt = option("--detect");
+const [cmd, ...args] = argv;
+const out = (s = "") => console.log(s);
+let exitCode = 0;
+const fail = (s: string) => {
+  console.error(s);
+  exitCode = 1;
+};
+
+async function ctx(): Promise<{ root: string; bp: Blueprint }> {
+  const root = rootOpt ?? findRoot();
+  if (!root || !existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE))) {
+    console.error(`No ${ARCH_DIR}/${BLUEPRINT_FILE} found. Run \`af init\` first.`);
+    process.exit(1);
+  }
+  return { root, bp: await loadBlueprint(root) };
+}
+
+function requireModule(bp: Blueprint, id: string | undefined): Module {
+  const m = id ? getModule(bp, id) : undefined;
+  if (!m) {
+    console.error(id ? `Unknown module "${id}". Modules: ${bp.modules.map((x) => x.id).join(", ")}` : "Module id required");
+    process.exit(1);
+  }
+  return m;
+}
+
+function printIssues(issues: { errors: string[]; warnings: string[] }, quietWarnings = false) {
+  for (const e of issues.errors) out(`  ✗ ${e}`);
+  if (!quietWarnings) for (const w of issues.warnings) out(`  ! ${w}`);
+}
+
+async function writeIfChanged(path: string, text: string, dry: boolean): Promise<"created" | "updated" | "unchanged"> {
+  const f = Bun.file(path);
+  const exists = await f.exists();
+  if (exists && (await f.text()) === text) return "unchanged";
+  if (!dry) await Bun.write(path, text);
+  return exists ? "updated" : "created";
+}
+
+// ── Blueprint edits ───────────────────────────────────────────────────────
+
+/** Remove every `--name value` pair from args and return the values (repeatable options) */
+const takeAll = (name: string) => {
+  const vals: string[] = [];
+  let i: number;
+  while ((i = args.indexOf(name)) >= 0) vals.push(...args.splice(i, 2).slice(1));
+  return vals;
+};
+const take = (name: string) => takeAll(name).pop();
+const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+
+/**
+ * Apply one edit and save only if it introduces no new validation errors. Formatting stays
+ * canonical (2-space JSON + trailing newline), so unrelated parts of the file don't change.
+ */
+async function edit(usage: string, change: (bp: Blueprint, pos: string[]) => string | { error: string }) {
+  if (args[0] !== "add") return fail(`Usage: af ${cmd} ${usage}`);
+  const { root, bp } = await ctx();
+  const before = validate(bp);
+  const pos = args.slice(1);
+  const r = change(bp, pos);
+  if (typeof r !== "string") return fail(r.error);
+  const after = validate(bp);
+  const fresh = after.errors.filter((e) => !before.errors.includes(e));
+  for (const e of fresh) out(`  ✗ ${e}`);
+  if (fresh.length) return fail(`Not saved: ${r} would add the error(s) above.`);
+  for (const w of after.warnings.filter((x) => !before.warnings.includes(x))) out(`  ! ${w}`);
+  await saveBlueprint(root, bp);
+  out(`${r}. Blueprint: ${after.errors.length} error(s), ${after.warnings.length} warning(s).`);
+}
+
+/** A module that may be edited: contract changes to approved modules go through `af reopen` */
+function draft(bp: Blueprint, id: string | undefined): Module | { error: string } {
+  const m = id ? getModule(bp, id) : undefined;
+  if (!m) return { error: id ? `Unknown module "${id}"` : "Module id required" };
+  if (m.status === "approved") return { error: `[${m.id}] is approved. Run \`af reopen ${m.id} --reason "…"\` first (contract changes need a decision).` };
+  return m;
+}
+
+const editCommands: Record<string, () => Promise<void>> = {
+  module: () =>
+    edit('add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]', (bp, [id]) => {
+      const layer = take("--layer");
+      const responsibility = take("--resp");
+      const kind = take("--kind");
+      const deps = list(take("--deps"));
+      const impl = take("--implements");
+      if (!id || !layer || !responsibility) return { error: 'Usage: af module add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]' };
+      if (getModule(bp, id)) return { error: `Module "${id}" already exists` };
+      const m: Module = { id, layer, ...(kind ? { kind: kind as Module["kind"] } : {}), status: "draft", responsibility };
+      if (impl) m.implements = impl;
+      if (deps.length) m.dependsOn = deps;
+      bp.modules.push(m);
+      return `Added module ${id} (draft)`;
+    }),
+  api: () =>
+    edit('add <module> <name> --sig "…" --doc "…" [--behavior "…"]… [--throws E]…', (bp, [id, name]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      const signature = take("--sig");
+      const doc = take("--doc");
+      const behaviors = takeAll("--behavior");
+      const throws = takeAll("--throws");
+      if (!name || !signature) return { error: 'Usage: af api add <module> <name> --sig "…" --doc "…" [--behavior "…"]… [--throws E]…' };
+      if ((m.api ?? []).some((a) => a.name === name)) return { error: `[${m.id}] already has api "${name}"` };
+      (m.api ??= []).push({ name, signature, ...(doc ? { doc } : {}), ...(behaviors.length ? { behaviors } : {}), ...(throws.length ? { throws } : {}) });
+      return `Added ${m.id}.${name}`;
+    }),
+  type: () =>
+    edit('add <module> <Name> --def "…" [--doc "…"]', (bp, [id, name]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      const definition = take("--def");
+      const doc = take("--doc");
+      if (!name || !definition) return { error: 'Usage: af type add <module> <Name> --def "…" [--doc "…"]' };
+      if ((m.types ?? []).some((t) => t.name === name)) return { error: `[${m.id}] already has type "${name}"` };
+      (m.types ??= []).push({ name, definition, ...(doc ? { doc } : {}) });
+      return `Added type ${m.id}.${name}`;
+    }),
+  error: () =>
+    edit('add <module> <Name> [--doc "…"]', (bp, [id, name]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      const doc = take("--doc");
+      if (!name) return { error: 'Usage: af error add <module> <Name> [--doc "…"]' };
+      if ((m.errors ?? []).some((e) => e.name === name)) return { error: `[${m.id}] already has error "${name}"` };
+      (m.errors ??= []).push({ name, ...(doc ? { doc } : {}) });
+      return `Added error ${m.id}.${name}`;
+    }),
+  event: () =>
+    edit('add <module> <name> [--payload "…"] [--doc "…"]', (bp, [id, name]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      // Rust: "" is a unit variant; TypeScript needs a type
+      const payload = take("--payload") ?? (bp.config.language === "rust" ? "" : "undefined");
+      const doc = take("--doc");
+      if (!name) return { error: 'Usage: af event add <module> <name> [--payload "…"] [--doc "…"]' };
+      if ((m.events ?? []).some((e) => e.name === name)) return { error: `[${m.id}] already emits "${name}"` };
+      (m.events ??= []).push({ name, payload, ...(doc ? { doc } : {}) });
+      return `Added event ${name} to ${m.id}`;
+    }),
+  invariant: () =>
+    edit('add <module> "…"', (bp, [id, text]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      if (!text?.trim()) return { error: 'Usage: af invariant add <module> "…"' };
+      (m.invariants ??= []).push(text.trim());
+      return `Added invariant to ${m.id}`;
+    }),
+  dep: () =>
+    edit("add <module> <dep…>", (bp, [id, ...deps]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      if (!deps.length) return { error: "Usage: af dep add <module> <dep…>" };
+      const fresh = deps.filter((d) => !(m.dependsOn ?? []).includes(d));
+      (m.dependsOn ??= []).push(...fresh);
+      return `${m.id} now depends on ${fresh.join(", ") || "(nothing new)"}`;
+    }),
+  subscribe: () =>
+    edit('add <module> <event> --from <module> [--doc "…"]', (bp, [id, event]) => {
+      const m = draft(bp, id);
+      if ("error" in m) return m;
+      const from = take("--from");
+      const doc = take("--doc");
+      if (!event || !from) return { error: 'Usage: af subscribe add <module> <event> --from <module> [--doc "…"]' };
+      (m.subscribes ??= []).push({ event, from, ...(doc ? { doc } : {}) });
+      return `${m.id} subscribes to ${event} from ${from}`;
+    }),
+  flow: () =>
+    edit('add <id> --title "…" [--step "…"]… [--modules a,b]', (bp, [id]) => {
+      const title = take("--title");
+      const steps = takeAll("--step");
+      if (!id || !title) return { error: 'Usage: af flow add <id> --title "…" [--step "…"]… [--modules a,b]' };
+      if ((bp.flows ?? []).some((f) => f.id === id)) return { error: `Flow "${id}" already exists` };
+      (bp.flows ??= []).push({ id, title, steps, modules: list(modulesOpt) });
+      return `Added flow ${id}`;
+    }),
+};
+
+async function printProgress(root: string, bp: Blueprint) {
+  const p = await projectProgress(root, bp);
+  out(`${"overall".padEnd(25)}${bar(p.percent, 100)} ${String(p.percent).padStart(3)}%   ${p.complete}/${p.modules} modules complete`);
+  for (const s of p.stages)
+    out(`  ${s.label.padEnd(23)}${bar(s.done, s.total)} ${String(Math.floor((100 * s.done) / s.total)).padStart(3)}%   ${s.done}/${s.total} ${s.unit}`);
+  out("Counted from stubs and test todos; `af verify --run` shows whether it passes.");
+}
+
+const commands: Record<string, () => Promise<void>> = {
+  ...editCommands,
+  async init() {
+    const root = rootOpt ?? process.cwd();
+    const dir = join(root, ARCH_DIR);
+    if (existsSync(join(dir, BLUEPRINT_FILE))) return fail(`${ARCH_DIR}/${BLUEPRINT_FILE} already exists`);
+    mkdirSync(dir, { recursive: true });
+    const templates = join(import.meta.dir, "..", "templates");
+    const bp = (await Bun.file(join(templates, "blueprint.empty.json")).json()) as Blueprint;
+    const available = ADAPTERS.map((a) => a.id).join(", ");
+    let adapter = languageOpt ? findAdapter(languageOpt) : undefined;
+    if (languageOpt && !adapter) return fail(`Unknown language "${languageOpt}". Available: ${available}`);
+    if (!adapter) {
+      // auto-detect from marker files; never guess when it's ambiguous or empty
+      const found = ADAPTERS.filter((a) => a.detect.some((f) => existsSync(join(root, f))));
+      if (found.length !== 1)
+        return fail(
+          found.length
+            ? `Several languages detected (${found.map((a) => a.id).join(", ")}). Pass --language <id>.`
+            : `No language detected (no ${ADAPTERS.flatMap((a) => a.detect).join(", ")}). Pass --language <id>: ${available}`,
+        );
+      adapter = found[0]!;
+    }
+    bp.project.name = args[0] ?? root.split("/").pop() ?? "project";
+    bp.config = { ...bp.config, ...adapter.defaults, language: adapter.id, layers: bp.config.layers };
+    await saveBlueprint(root, bp);
+    for (const f of ["requirements.md", "research.md", "decisions.md"])
+      if (!existsSync(join(dir, f))) await Bun.write(join(dir, f), Bun.file(join(templates, f)));
+    out(`Created ${ARCH_DIR}/{blueprint.json,requirements.md,research.md,decisions.md} (language: ${adapter.id})`);
+  },
+
+  async languages() {
+    if (args[0] !== "new") {
+      for (const a of ADAPTERS) out(`${a.id.padEnd(14)} ${a.description}`);
+      return;
+    }
+    const id = args[1];
+    const ext = extOpt?.replace(/^\./, "");
+    if (!id || !ext) return fail("Usage: af languages new <id> --ext <file extension> [--detect go.mod,…]");
+    if (!isAdapterId(id)) return fail(`"${id}" is not a valid adapter id: lowercase letters, digits and dashes (e.g. go, python-django)`);
+    if (findAdapter(id)) return fail(`An adapter "${id}" already exists`);
+    const dir = join(import.meta.dir, "lib", "languages");
+    const file = join(dir, `${id}.ts`);
+    if (existsSync(file)) return fail(`${file} already exists`);
+    const index = join(dir, "index.ts");
+    const registered = registerAdapter(await Bun.file(index).text(), id);
+    if (!registered) return fail(`Could not find the ADAPTERS list in ${index}; register the adapter by hand`);
+    await Bun.write(file, renderAdapterSkeleton(id, ext, list(detectOpt)));
+    await Bun.write(index, registered);
+    const skill = join(import.meta.dir, "..");
+    const rel = (p: string) => relative(skill, p);
+    out(`Created ${rel(file)}: a compiling skeleton; every todo("…") member throws until you implement it.`);
+    out(`Registered it in ${rel(index)}. \`af languages\` lists it, \`af init --language ${id}\` works.`);
+    out("");
+    out("Next:");
+    out(`1. Implement the todo("…") members, in the order the file header gives. Rules: ${rel(join(dir, "README.md"))}; models: rust.ts, typescript.ts.`);
+    out(`2. Add templates/blueprint.example.${id}.json: the to-do example with types and signatures in ${id} syntax.`);
+    out(`3. In the architect-first repo, add FIXTURES["${id}"] to test/conformance.test.ts and run \`bun test\` until it passes.`);
+    out(`4. Try it on a throwaway project: \`af init --language ${id}\`, a small blueprint, \`af scaffold\`, then \`af verify --run\` (set config.commands).`);
+    out("Until then the conformance tests fail for this adapter. That's expected: they are the checklist.");
+  },
+
+  async validate() {
+    const { bp } = await ctx();
+    const issues = validate(bp);
+    printIssues(issues);
+    out(`${issues.errors.length} error(s), ${issues.warnings.length} warning(s), ${bp.modules.length} module(s)`);
+    if (issues.errors.length) exitCode = 1;
+  },
+
+  async approve() {
+    const { root, bp } = await ctx();
+    // no ids (or the old --all) = every draft module; approved modules are never silently re-approved
+    const ids = args.filter((a) => !a.startsWith("--"));
+    const requested = ids.length ? ids.map((id) => requireModule(bp, id)) : bp.modules.filter((m) => m.status !== "approved");
+    const changed = requested.filter((m) => m.status === "approved" && m.approvedHash && m.approvedHash !== contractHash(m));
+    if (changed.length)
+      return fail(
+        `Changed since approval: ${changed.map((m) => m.id).join(", ")}. Run \`af reopen <id> --reason "…"\` (logs a decision), then approve.`,
+      );
+    const targets = requested.filter((m) => m.status !== "approved");
+    const blocked = targets.filter((m) => m.openQuestions?.length);
+    if (blocked.length) return fail(`Cannot approve with open questions: ${blocked.map((m) => m.id).join(", ")}`);
+    const today = new Date().toISOString().slice(0, 10);
+    for (const m of targets) Object.assign(m, { status: "approved", approvedAt: today, approvedHash: contractHash(m) });
+    // approved before hashes existed: record a baseline so later changes are visible
+    const baselined = bp.modules.filter((m) => m.status === "approved" && !m.approvedHash);
+    for (const m of baselined) m.approvedHash = contractHash(m);
+    const issues = validate(bp);
+    if (issues.errors.length) {
+      printIssues(issues, true);
+      return fail("Not approved: fix blueprint errors first");
+    }
+    if (!targets.length && !baselined.length) return out(ids.length ? `Already approved: ${ids.join(", ")}` : "No draft modules to approve.");
+    await saveBlueprint(root, bp);
+    if (targets.length) out(`Approved: ${targets.map((m) => m.id).join(", ")}`);
+    const skipped = requested.filter((m) => !targets.includes(m));
+    if (skipped.length) out(`Already approved: ${skipped.map((m) => m.id).join(", ")}`);
+    if (baselined.length) out(`Recorded the approved contract hash of ${baselined.length} module(s) approved earlier.`);
+  },
+
+  async reopen() {
+    const { root, bp } = await ctx();
+    const ids = args.filter((a) => !a.startsWith("--"));
+    if (!ids.length) return fail('Usage: af reopen <id…> --reason "why the contract must change"');
+    const targets = ids.map((id) => requireModule(bp, id));
+    const drafts = targets.filter((m) => m.status !== "approved");
+    if (drafts.length) return fail(`Not approved, nothing to reopen: ${drafts.map((m) => m.id).join(", ")}`);
+    const path = join(root, ARCH_DIR, "decisions.md");
+    const file = Bun.file(path);
+    let text = (await file.exists()) ? await file.text() : "# Decision log\n";
+    const names = targets.map((m) => m.id).join(", ");
+    if (reasonOpt?.trim()) {
+      const entries = text.replace(/<!--[\s\S]*?-->/g, ""); // the template's example entry is commented out
+      const n = Math.max(0, ...[...entries.matchAll(/^## D-(\d+)\b/gm)].map((x) => Number(x[1]))) + 1;
+      const today = new Date().toISOString().slice(0, 10);
+      text =
+        text.trimEnd() +
+        `\n\n## D-${String(n).padStart(3, "0")} · ${today} · Reopen ${names}\nModules: ${names}\nContext: ${reasonOpt.trim()}\n` +
+        `Decision: contract reopened for change (af reopen); details follow when it is approved again\n`;
+      await Bun.write(path, text);
+    } else {
+      const last = text.split(/^## /m).slice(1).pop() ?? "";
+      const missing = targets.filter((m) => !new RegExp(`(^|[^\\w-])${m.id}([^\\w-]|$)`, "m").test(last));
+      if (missing.length)
+        return fail(
+          `Reopening changes an approved contract, so it needs a decision. Pass --reason "…" (appended to decisions.md), ` +
+            `or first add an entry naming ${missing.map((m) => m.id).join(", ")}.`,
+        );
+    }
+    for (const m of targets) m.status = "draft";
+    await saveBlueprint(root, bp);
+    out(`Reopened (draft): ${names}${reasonOpt?.trim() ? " — decision appended to decisions.md" : ""}`);
+    out(`Change the contract, then \`af approve\` and \`af scaffold\`. Other modules stay approved.`);
+  },
+
+  async scaffold() {
+    const { root, bp } = await ctx();
+    const dry = args.includes("--dry-run");
+    const drafts = args.includes("--include-drafts");
+    const ids = args.filter((a) => !a.startsWith("--"));
+    const issues = validate(bp);
+    if (issues.errors.length) {
+      printIssues(issues, true);
+      return fail("Scaffold aborted: blueprint has errors");
+    }
+    const lang = adapterFor(bp);
+    const targets = ids.length ? ids.map((id) => requireModule(bp, id)) : topoOrder(bp);
+    for (const m of targets) {
+      if (m.status !== "approved" && !drafts) {
+        out(`- ${m.id}: skipped (status ${m.status ?? "draft"}; approve first)`);
+        continue;
+      }
+      const f = moduleFiles(bp, m);
+      const abs = (p: string) => join(root, p);
+      const report: string[] = [];
+      const c = await writeIfChanged(abs(f.contract), lang.renderContract(bp, m), dry);
+      if (c !== "unchanged") report.push(`contract ${c}`);
+      const testing = lang.renderTesting(bp, m);
+      if (testing !== null) {
+        const t = await writeIfChanged(abs(f.testing), testing, dry);
+        if (t !== "unchanged") report.push(`fakes ${t}`);
+      }
+      for (const [key, render] of [
+        ["impl", lang.renderImpl],
+        ["index", lang.renderIndex],
+        ["test", lang.renderTest],
+      ] as const) {
+        const path = abs(f[key]);
+        const text = render.call(lang, bp, m);
+        if (text === null) continue;
+        if (!(await Bun.file(path).exists())) {
+          if (!dry) await Bun.write(path, text);
+          report.push(`${key} created`);
+        }
+      }
+      // Reconcile existing user-owned files with contract additions
+      const api = kindOf(m) === "port" || kindOf(m) === "composition" ? [] : apiOf(bp, m);
+      const implFile = Bun.file(abs(f.impl));
+      if (api.length && (await implFile.exists())) {
+        const missing = lang.missingImplMembers(bp, await implFile.text(), m);
+        if (missing.length) report.push(`impl missing: ${missing.map((a) => a.name).join(", ")} (add stubs)`);
+      }
+      const testFile = Bun.file(abs(f.test));
+      const groups = kindOf(m) === "port" || kindOf(m) === "composition" ? [] : testGroups(bp, m);
+      if (groups.length && (await testFile.exists())) {
+        let t = await testFile.text();
+        const add = groups.filter((a) => !lang.hasTestBlock(t, m, a));
+        if (add.length) {
+          t = t.trimEnd() + "\n\n" + add.map((a) => lang.renderTestBlock(bp, m, a)).join("\n");
+          if (!dry) await Bun.write(abs(f.test), t);
+          report.push(`tests appended: ${add.map((a) => a.name).join(", ")}`);
+        }
+      }
+      out(`- ${m.id} (${modulePath(bp, m)}): ${report.join("; ") || "up to date"}`);
+    }
+    for (const pf of await projectFileStates(root, bp)) {
+      if (pf.state === "ok") continue;
+      if (pf.state === "user-owned") {
+        out(`- ${pf.path}: not generated by architect-first; left alone. It must contain:\n` + pf.content.split("\n").map((l) => "    " + l).join("\n"));
+        continue;
+      }
+      if (!dry) await Bun.write(join(root, pf.path), pf.content);
+      out(`- ${pf.path}: ${pf.state === "missing" ? "created" : "updated"}`);
+    }
+    if (bp.flows?.length) {
+      const path = bp.config.flowTests ?? lang.flowTestFile;
+      const file = Bun.file(join(root, path));
+      if (!(await file.exists())) {
+        if (!dry) await Bun.write(join(root, path), lang.renderFlowFile(bp, bp.flows));
+        out(`- flows (${path}): created, ${bp.flows.length} pending end-to-end test(s)`);
+      } else {
+        const t = await file.text();
+        const add = bp.flows.filter((fl) => !lang.hasFlowBlock(t, fl));
+        if (add.length) {
+          if (!dry) await Bun.write(join(root, path), t.trimEnd() + "\n\n" + add.map((fl) => lang.renderFlowBlock(bp, fl)).join("\n"));
+          out(`- flows (${path}): appended ${add.map((fl) => fl.id).join(", ")}`);
+        }
+      }
+    }
+    if (dry) out("(dry run — nothing written)");
+  },
+
+  async status() {
+    const { root, bp } = await ctx();
+    out("module".padEnd(24) + "layer".padEnd(16) + "spec".padEnd(10) + "state".padEnd(13) + "stubs  todos");
+    for (const m of topoOrder(bp)) {
+      const s = await moduleStats(root, bp, m);
+      out(
+        m.id.padEnd(24) +
+          m.layer.padEnd(16) +
+          (m.status ?? "draft").padEnd(10) +
+          s.state.padEnd(13) +
+          `${s.stubs}/${s.functions}`.padEnd(7) +
+          s.todos,
+      );
+    }
+    const fl = await flowStats(root, bp);
+    if (fl)
+      out(
+        `\nflows: ${fl.flows} in ${fl.path}, ${fl.todos} todo(s)` +
+          (!fl.exists ? " (file missing: run scaffold)" : fl.written < fl.flows ? ` (${fl.flows - fl.written} without a test: run scaffold)` : ""),
+      );
+    out();
+    await printProgress(root, bp);
+  },
+
+  async progress() {
+    if (!args.includes("--line")) {
+      const { root, bp } = await ctx();
+      return printProgress(root, bp);
+    }
+    // a status line runs in any directory: print nothing outside an architect-first project
+    const root = rootOpt ?? findRoot();
+    if (!root || !existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE))) return;
+    const p = await projectProgress(root, await loadBlueprint(root));
+    out(`architect-first ${bar(p.percent, 100, 10)} ${p.percent}% · ${p.complete}/${p.modules} modules`);
+  },
+
+  async next() {
+    const { root, bp } = await ctx();
+    const done = new Set<string>();
+    const stats = new Map<string, Awaited<ReturnType<typeof moduleStats>>>();
+    for (const m of bp.modules) {
+      const s = await moduleStats(root, bp, m);
+      stats.set(m.id, s);
+      if (s.state === "implemented" || s.state === "complete") done.add(m.id);
+    }
+    const ready = topoOrder(bp).filter(
+      (m) => !done.has(m.id) && stats.get(m.id)!.scaffolded && (m.dependsOn ?? []).every((d) => done.has(d)),
+    );
+    const unscaffolded = bp.modules.filter((m) => !stats.get(m.id)!.scaffolded).map((m) => m.id);
+    if (ready.length) for (const m of ready) out(`${m.id}  (${stats.get(m.id)!.stubs} stubs, ${stats.get(m.id)!.todos} test todos)`);
+    else out(done.size === bp.modules.length ? "All modules implemented." : "Nothing ready.");
+    if (unscaffolded.length) out(`not scaffolded: ${unscaffolded.join(", ")}`);
+  },
+
+  async context() {
+    const { root, bp } = await ctx();
+    const lang = adapterFor(bp);
+    const m = requireModule(bp, args[0]);
+    const f = moduleFiles(bp, m);
+    const s = await moduleStats(root, bp, m);
+    const P = pascal(m.id);
+    const naming = lang.naming ?? {
+      factory: (id: string) => `create${pascal(id)}`,
+      depField: camel,
+      importOf: (b: Blueprint, d: Module) => `import from "${modulePath(b, d)}" (index)`,
+    };
+    out(`# Implement: ${m.id}  [${m.layer}, ${kindOf(m)}]  state=${s.state}`);
+    out(m.responsibility);
+    if (m.notes) out(`Notes: ${m.notes}`);
+    const kind = kindOf(m);
+    const api = apiOf(bp, m);
+    if (m.implements) out(`Implements port [${m.implements}]: ${naming.factory(m.id)}(deps) must return a full ${pascal(m.implements)}Api.`);
+    if (kind === "port") out(`This is a port (interface only). Nothing to implement here; implement it in a module with implements: "${m.id}".`);
+    out(`\n## Files`);
+    out(`- contract (generated, read-only): ${f.contract}`);
+    if (lang.renderTesting(bp, m) !== null) out(`- test doubles (generated, read-only): ${f.testing}`);
+    if (kind === "composition") out(`- wiring is fully generated from the blueprint; change dependsOn/bindings, not code`);
+    else if (kind !== "port" && api.length) out(`- implement here: ${f.impl}  (${s.stubs} stubs)`);
+    if (kind !== "port" && kind !== "composition") out(`- tests: ${f.test}  (${s.todos} todos)`);
+    out(`- may create private helpers inside ${f.dir}/`);
+    if (m.types?.length) {
+      out(`\n## Types (from contract)`);
+      for (const t of m.types) out(`- ${t.name} = ${t.definition}${t.doc ? `  // ${t.doc}` : ""}`);
+    }
+    if (m.errors?.length) out(`\n## Errors\n` + m.errors.map((e) => `- ${e.name}${e.doc ? `: ${e.doc}` : ""}`).join("\n"));
+    if (api.length) {
+      out(`\n## API (${P}Api${m.implements ? ` = ${pascal(m.implements)}Api` : ""})`);
+      for (const a of api) {
+        out(`- ${a.name}: ${a.signature}`);
+        if (a.doc) out(`    ${a.doc}`);
+        for (const b of a.behaviors ?? []) out(`    • ${b}`);
+        if (a.throws?.length) out(`    throws: ${a.throws.join(", ")}`);
+      }
+    }
+    if (m.events?.length) out(`\n## Events emitted\n` + m.events.map((e) => `- ${e.name}: ${e.payload}`).join("\n"));
+    if (m.subscribes?.length) {
+      out(`\n## Events you subscribe to (each has a test todo; reference the event name, don't hard-code a copy elsewhere)`);
+      for (const sub of m.subscribes) {
+        const ev = getModule(bp, sub.from)?.events?.find((e) => e.name === sub.event);
+        out(`- ${sub.event} from [${sub.from}]${ev ? `: ${ev.payload || "(no payload)"}` : ""}${sub.doc ? `  → ${sub.doc}` : ""}`);
+      }
+    }
+    if (m.invariants?.length) out(`\n## Invariants\n` + m.invariants.map((i) => `- ${i}`).join("\n"));
+    if (kind === "composition") {
+      out(`\n## Wiring (generated)`);
+      for (const sl of compositionPlan(bp, m).slots)
+        out(`- ${sl.key} = ${naming.factory(sl.module.id)}(${sl.deps.length ? `{ ${sl.deps.join(", ")} }` : "{}"})${sl.port ? `   // binds port [${sl.port.id}]` : ""}`);
+    }
+    const injected = new Set(injectedDeps(bp, m).map((d) => d.id));
+    const deps = (m.dependsOn ?? []).map((d) => getModule(bp, d)!).filter((d) => kind !== "composition");
+    if (deps.length) {
+      out(`\n## Dependencies — use ONLY these (signatures inline; do not open their impl files)`);
+      for (const d of deps) {
+        const used = m.uses?.[d.id];
+        const how = injected.has(d.id)
+          ? `injected as deps.${naming.depField(d.id)}${used ? ` (only: ${used.join(", ")})` : ""}`
+          : d.id === m.implements
+            ? "the port you implement (types only)"
+            : naming.importOf(bp, d);
+        out(`### ${d.id} — ${how}`);
+        for (const t of d.types ?? []) out(`  type ${t.name} = ${t.definition}`);
+        for (const e of d.errors ?? []) out(`  error ${e.name}`);
+        if (d.id === m.implements) continue;
+        for (const a of apiOf(bp, d)) if (!used || used.includes(a.name)) out(`  ${a.name}: ${a.signature}${a.doc ? `  // ${a.doc}` : ""}`);
+      }
+    }
+    if (bp.libraries) {
+      const allowed = (m.packages ?? []).map((p) => bp.libraries!.find((l) => normPkg(l.name) === normPkg(p))!).filter(Boolean);
+      out(`\n## Third-party packages you may import`);
+      if (!allowed.length) out(`- none. Need one? STOP and ask: it's an architecture decision (research phase).`);
+      for (const l of allowed) out(`- ${l.name}${l.version ? `@${l.version}` : ""}: ${l.purpose}`);
+    }
+    const notes = lang.contextNotes?.(bp, m) ?? [];
+    if (notes.length) out(`\n## Testing\n` + notes.map((n) => `- ${n}`).join("\n"));
+    out(`\n## Rules`);
+    out(`- Do not edit ${f.contract} or the blueprint. If the contract is wrong, STOP and report a contract change request.`);
+    out(`- Do not import modules outside the dependency list, or packages outside the list above. Do not read other modules' internals.`);
+    out(`- Dependency injection: use services only through \`deps\`; never import or construct them. No hidden dependencies (clock, env, randomness, network) outside injected deps.`);
+    out(`- Turn each pending (todo) test into a real test, then replace each NOT_IMPLEMENTED stub.`);
+    out(`- Done when: \`af verify --run\` passes and \`af status\` shows ${m.id} complete.`);
+  },
+
+  async verify() {
+    const { root, bp } = await ctx();
+    const run = args.includes("--run");
+    let failed = false;
+    out("Blueprint:");
+    const issues = validate(bp);
+    printIssues(issues, true);
+    out(`  ${issues.errors.length ? "✗" : "✓"} ${issues.errors.length} error(s), ${issues.warnings.length} warning(s)`);
+    if (issues.errors.length) failed = true;
+    for (const m of bp.modules) {
+      if (m.status === "approved" && m.approvedHash && m.approvedHash !== contractHash(m))
+        out(`  ! [${m.id}] contract changed since approval${m.approvedAt ? ` (${m.approvedAt})` : ""}; \`af reopen ${m.id} --reason "…"\`, then approve`);
+      else if (m.status !== "approved" && m.approvedHash) out(`  ! [${m.id}] reopened for a contract change (draft); approve it once the change is done`);
+    }
+
+    out("Contracts:");
+    let driftCount = 0;
+    for (const m of bp.modules) {
+      for (const d of await generatedDrift(root, bp, m)) {
+        if (d.state === "drift") {
+          driftCount++;
+          out(`  ✗ ${m.id}: ${d.file} differs from blueprint (hand-edited or blueprint changed — run scaffold, log decision)`);
+        } else if (d.state === "missing" && m.status === "approved") out(`  ! ${m.id}: ${d.file} missing (approved but not scaffolded)`);
+      }
+    }
+    for (const pf of await projectFileStates(root, bp)) {
+      if (pf.state === "drift") {
+        driftCount++;
+        out(`  ✗ ${pf.path} differs from blueprint (run scaffold)`);
+      } else if (pf.state === "missing") out(`  ! ${pf.path} missing (run scaffold)`);
+    }
+    if (!driftCount) out("  ✓ no drift");
+    else failed = true;
+
+    out("Boundaries:");
+    if (!bp.libraries) out("  (blueprint has no \"libraries\" list, so third-party imports are not checked)");
+    const { violations, orphans } = await boundaryCheck(root, bp);
+    for (const v of violations) out(`  ✗ ${v.file}: ${v.message}  (${v.spec})`);
+    for (const o of orphans) out(`  ! ${o}: not inside any module`);
+    if (!violations.length) out("  ✓ imports respect dependsOn, public surfaces and injection");
+    else failed = true;
+
+    if (bp.libraries?.length) {
+      out("Libraries:");
+      const stale = bp.libraries.filter((l) => !l.checked || Date.now() - new Date(l.checked).getTime() > 1000 * 60 * 60 * 24 * 180);
+      for (const l of stale) out(`  ! ${l.name}: evidence ${l.checked ? `from ${l.checked}` : "missing"}; run \`af libs audit --update\``);
+      if (!stale.length) out(`  ✓ ${bp.libraries.length} approved, evidence < 6 months old`);
+    }
+
+    out("Hidden dependencies:");
+    const effects = await sideEffectCheck(root, bp);
+    for (const e of effects) out(`  ! ${e.file}: \`${e.match}\` — ${e.hint} (or set allowSideEffects on [${e.module}])`);
+    if (!effects.length) out("  ✓ no ambient side effects outside infrastructure");
+
+    const stats = new Map<string, Awaited<ReturnType<typeof moduleStats>>>();
+    for (const m of bp.modules) stats.set(m.id, await moduleStats(root, bp, m));
+
+    if (bp.modules.some((m) => m.subscribes?.length)) {
+      out("Subscriptions:");
+      // only for modules with no stubs left: before that, the handler may simply not exist yet
+      const missing = (await subscriptionCheck(root, bp)).filter((x) => ["implemented", "complete"].includes(stats.get(x.module)!.state));
+      for (const x of missing) out(`  ! [${x.module}] subscribes to "${x.event}" from [${x.from}], but no implementation file mentions it`);
+      if (!missing.length) out("  ✓ every implemented subscriber references its events");
+    }
+
+    out("Progress:");
+    let stubs = 0;
+    let todos = 0;
+    for (const s of stats.values()) {
+      stubs += s.stubs;
+      todos += s.todos;
+    }
+    const fl = await flowStats(root, bp);
+    // a flow file inside a module directory is already counted with that module
+    const flowTodos = fl && !fl.insideModule ? fl.todos : 0;
+    out(`  ${stubs} stub(s), ${todos + flowTodos} test todo(s) remaining${fl ? ` (${fl.todos} in end-to-end flows)` : ""}`);
+    if (fl && !fl.exists) out(`  ! ${fl.path} missing: run scaffold to generate the end-to-end flow tests`);
+    else if (fl && fl.written < fl.flows) out(`  ! ${fl.flows - fl.written} flow(s) without an end-to-end test: run scaffold`);
+
+    if (run) {
+      for (const [name, command] of Object.entries(bp.config.commands ?? {})) {
+        if (!command) continue;
+        out(`${name}: ${command}`);
+        const p = Bun.spawnSync(["sh", "-c", command], { cwd: root, stdout: "pipe", stderr: "pipe" });
+        const text = (p.stdout.toString() + p.stderr.toString()).trim();
+        if (p.exitCode === 0) out("  ✓ passed");
+        else {
+          failed = true;
+          out(`  ✗ exit ${p.exitCode}`);
+          // tail only: keep token cost low
+          out(text.split("\n").slice(-40).map((l) => "  " + l).join("\n"));
+        }
+      }
+    }
+    out(failed ? "VERIFY FAILED" : "VERIFY OK");
+    if (failed) exitCode = 1;
+  },
+
+  async libs() {
+    const [sub, ...rest] = args;
+    const root = rootOpt ?? findRoot();
+    const bp = root && existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    const registry = (registryOpt ?? (bp ? adapterFor(bp).registry : undefined)) as Registry | undefined;
+    if (registryOpt && registry !== "npm" && registry !== "crates") return fail("Unknown --registry: use npm or crates");
+    const lang = bp ? adapterFor(bp) : undefined;
+    if (!registry && !(sub === "add" && bp && lang))
+      return fail(
+        lang
+          ? `af libs can't look up ${lang.id} packages (supported registries: npm, crates). Research them by hand, put the evidence in research.md, and record them with \`af libs add <pkg> --purpose "…"\`.`
+          : "Pass --registry npm|crates (or run inside a project with a blueprint)",
+      );
+    const policy = bp?.config.libraryPolicy ?? {};
+    const show = (infos: Awaited<ReturnType<typeof packageInfo>>[]) => {
+      for (const p of infos) out(formatRow(p, judge(p, policy)));
+    };
+    if (sub === "search") {
+      if (!rest.length) return fail("Usage: af libs search <query…>");
+      const results = await searchPackages(registry!, rest.join(" "), Number(limitOpt ?? 8));
+      if (!results.length) return out("No results.");
+      out(`${registry} results for "${rest.join(" ")}" (✓ ok, ! check the reasons, ✗ avoid):`);
+      show(results);
+      return;
+    }
+    if (sub === "check") {
+      if (!rest.length) return fail("Usage: af libs check <pkg…>");
+      show(await Promise.all(rest.map((n) => packageInfo(registry!, n))));
+      return;
+    }
+    if (!bp || !root) return fail(`\`af libs ${sub ?? ""}\` needs a project blueprint`);
+    if (sub === "add") {
+      const name = rest[0];
+      if (!name || !purposeOpt) return fail('Usage: af libs add <pkg> --purpose "…" [--modules a,b] [--force]');
+      let info: Partial<Awaited<ReturnType<typeof packageInfo>>> & { name: string } = { name };
+      if (registry) {
+        const found = await packageInfo(registry, name);
+        const verdict = judge(found, policy);
+        out(formatRow(found, verdict));
+        if (verdict.level === "reject" && !args.includes("--force")) return fail("Not added: the package fails the library policy (pass --force to override, and log why in decisions.md)");
+        info = found;
+      } else out(`No registry lookup for ${lang!.id}: recording ${name} without evidence. Put the evidence (stars, last release, license) in research.md.`);
+      const modules = (modulesOpt ?? "").split(",").filter(Boolean).map((id) => requireModule(bp, id));
+      bp.libraries ??= [];
+      const entry = {
+        name: info.name,
+        purpose: purposeOpt,
+        version: info.version,
+        repository: info.repository,
+        stars: info.github?.stars,
+        lastRelease: info.lastRelease?.slice(0, 10),
+        license: info.license ?? info.github?.license,
+        downloads: info.downloads,
+        checked: new Date().toISOString().slice(0, 10),
+      };
+      const i = bp.libraries.findIndex((l) => normPkg(l.name) === normPkg(name));
+      if (i >= 0) bp.libraries[i] = { ...bp.libraries[i], ...entry };
+      else bp.libraries.push(entry);
+      for (const m of modules) if (!(m.packages ?? []).some((p) => normPkg(p) === normPkg(info.name))) (m.packages ??= []).push(info.name);
+      await saveBlueprint(root, bp);
+      out(`Recorded ${info.name} in blueprint.libraries${modules.length ? `; allowed in ${modules.map((m) => m.id).join(", ")}` : ""}.`);
+      out(`Log the choice (and the alternatives you rejected) in ${ARCH_DIR}/decisions.md.`);
+      return;
+    }
+    if (sub === "audit" || sub === undefined) {
+      const libs = bp.libraries ?? [];
+      if (!libs.length) return out("No libraries declared.");
+      const infos = await Promise.all(libs.map((l) => packageInfo(registry!, l.name)));
+      show(infos);
+      if (args.includes("--update")) {
+        const today = new Date().toISOString().slice(0, 10);
+        infos.forEach((info, i) => {
+          if (!info.found) return;
+          Object.assign(libs[i]!, {
+            stars: info.github?.stars,
+            lastRelease: info.lastRelease?.slice(0, 10),
+            downloads: info.downloads,
+            license: info.license ?? info.github?.license,
+            checked: today,
+          });
+        });
+        await saveBlueprint(root, bp);
+        out("Evidence updated.");
+      }
+      if (infos.some((p) => judge(p, policy).level === "reject")) exitCode = 1;
+      return;
+    }
+    fail(`Unknown: af libs ${sub}. Use search | check | add | audit.`);
+  },
+
+  async graph() {
+    const { bp } = await ctx();
+    if (args.includes("--mermaid")) return out(mermaid(bp));
+    for (const m of topoOrder(bp)) out(`${m.layer.padEnd(16)} ${m.id}${m.dependsOn?.length ? `  ← ${m.dependsOn.join(", ")}` : ""}`);
+  },
+
+  async docs() {
+    const { root, bp } = await ctx();
+    let md = `<!-- generated by architect-first from blueprint.json — do not edit -->\n# ${bp.project.name} architecture\n\n`;
+    if (bp.project.summary) md += bp.project.summary + "\n\n";
+    md += "```mermaid\n" + mermaid(bp) + "\n```\n\n| Module | Layer | Kind | Spec | Responsibility |\n|---|---|---|---|---|\n";
+    for (const m of topoOrder(bp)) md += `| ${m.id} | ${m.layer} | ${kindOf(m)} | ${m.status ?? "draft"} | ${m.responsibility} |\n`;
+    for (const m of topoOrder(bp)) {
+      md += `\n## ${m.id}\n\n${m.responsibility}\n\n`;
+      if (m.dependsOn?.length) md += `**Depends on:** ${m.dependsOn.join(", ")}\n\n`;
+      if (m.implements) md += `**Implements port:** ${m.implements}\n\n`;
+      if (m.uses) md += `**Uses:** ${Object.entries(m.uses).map(([d, n]) => `${d}.{${n.join(", ")}}`).join("; ")}\n\n`;
+      if (m.bindings) md += `**Bindings:** ${Object.entries(m.bindings).map(([p, i]) => `${p} → ${i}`).join(", ")}\n\n`;
+      if (m.api?.length) md += m.api.map((a) => `- \`${a.name}: ${a.signature}\`${a.doc ? ` — ${a.doc}` : ""}`).join("\n") + "\n\n";
+      if (m.events?.length) md += `**Events:** ${m.events.map((e) => `\`${e.name}\``).join(", ")}\n\n`;
+      if (m.subscribes?.length) md += `**Subscribes:** ${m.subscribes.map((x) => `\`${x.event}\` (${x.from})`).join(", ")}\n\n`;
+      if (m.invariants?.length) md += `**Invariants:**\n${m.invariants.map((i) => `- ${i}`).join("\n")}\n\n`;
+      if (m.openQuestions?.length) md += `**Open questions:**\n${m.openQuestions.map((q) => `- ${q}`).join("\n")}\n\n`;
+    }
+    if (bp.flows?.length) {
+      md += `\n## Flows\n`;
+      for (const f of bp.flows)
+        md += `\n### ${f.id}: ${f.title}\n\n${f.steps.map((x, i) => `${i + 1}. ${x}`).join("\n")}\n\n**Modules:** ${f.modules.join(", ")}\n`;
+    }
+    await Bun.write(join(root, ARCH_DIR, "ARCHITECTURE.md"), md.trimEnd() + "\n");
+    out(`Wrote ${ARCH_DIR}/ARCHITECTURE.md`);
+  },
+};
+
+function mermaid(bp: Blueprint): string {
+  const lines = ["graph TD"];
+  for (const layer of bp.config.layers) {
+    const ms = bp.modules.filter((m) => m.layer === layer);
+    if (!ms.length) continue;
+    lines.push(`  subgraph ${layer}`);
+    for (const m of ms) lines.push(`    ${m.id.replace(/-/g, "_")}["${m.id}"]`);
+    lines.push("  end");
+  }
+  for (const m of bp.modules)
+    for (const d of m.dependsOn ?? []) lines.push(`  ${m.id.replace(/-/g, "_")} --> ${d.replace(/-/g, "_")}`);
+  return lines.join("\n");
+}
+
+if (!cmd || cmd === "help" || cmd === "--help" || !commands[cmd]) {
+  out(HELP);
+  process.exit(cmd && cmd !== "help" && cmd !== "--help" ? 1 : 0);
+}
+try {
+  await commands[cmd]!();
+} catch (e) {
+  // an unfinished adapter (af languages new): say which member is missing, no stack trace
+  if ((e as Error).name !== ADAPTER_TODO) throw e;
+  fail((e as Error).message);
+}
+process.exit(exitCode);

@@ -1,0 +1,525 @@
+# architect-first
+
+A Claude Code skill for **specification-first development**. You decide the architecture first, freeze the contracts, and generate a skeleton that compiles. Writing the implementation then becomes a small, mechanical step done one module at a time.
+
+```
+requirements → architecture → contracts → compiling stubs → implement one module → verify
+```
+
+---
+
+## Who this is for
+
+This skill is for **developers who know what they're doing** and want AI-written code that follows a deliberate system design. You are the architect: Claude proposes the modules, dependencies and contracts, and you are expected to judge them before approving.
+
+It fits if you:
+
+- can read a type signature and an interface, and will push back on a bad one
+- understand module boundaries, layering and dependency injection, or want to work strictly by them
+- are building something that will live through several iterations and should stay maintainable
+- accept a few review gates up front in exchange for control over the result
+
+It's probably not for you if you want to describe an idea and get a working app with no decisions to make, or if you're writing a throwaway script or a quick prototype. The process would only slow you down.
+
+The skill enforces structure: approved contracts, declared dependencies, import boundaries and a test slot for every specified behavior. It can't tell you whether the design is a good one. That judgment is yours.
+
+---
+
+## Why this exists
+
+When you ask an AI to "build feature X", it works out the architecture, interfaces, implementation and tests all at once. Every new feature makes it revisit earlier decisions and re-read large parts of the codebase. That is slow, burns tokens, and lets the architecture drift.
+
+A developer working without AI separates those steps: requirements, then architecture, then contracts, then skeleton, then tests, and only then implementation. This skill makes Claude work the same way:
+
+- **Design decisions are made once, deliberately**, and written to a file (the blueprint).
+- **Contracts are generated from that file**, so they can't be changed casually during coding.
+- **Implementing a module needs only a small brief** (`af context <module>`), not the whole project.
+- **Deterministic work is done by a script.** Validation, code generation, dependency ordering, boundary checks and progress tracking cost no LLM tokens.
+- **Dependency injection is required.** Every unit can be developed, tested, replaced and reused on its own (see [Dependency injection](#dependency-injection)).
+
+---
+
+## Installation
+
+Requirements: [Bun](https://bun.sh) installed globally. The CLI has no npm dependencies.
+
+**As a plugin (recommended).** This repository is a Claude Code plugin marketplace. In Claude Code:
+
+```
+/plugin install architect-first --marketplace Fanna1119/architect-first
+```
+
+That's the one-step form (Claude Code 2.1.275 or later). On older versions use two steps: `/plugin marketplace add Fanna1119/architect-first`, then `/plugin install architect-first@architect-first`. From a shell: `claude plugin marketplace add Fanna1119/architect-first` and `claude plugin install architect-first@architect-first`.
+
+The skill is then available as `/architect-first:architect-first`, and as plain `/architect-first` when nothing else has that name. Get updates with `claude plugin update architect-first@architect-first`. Users get a new version only when `version` in `skill/.claude-plugin/plugin.json` goes up, so bump it with every release.
+
+**From a clone, for development.** Link the skill folder, and edits in `skill/` take effect immediately:
+
+```sh
+git clone https://github.com/Fanna1119/architect-first architect-first
+ln -s "$PWD/architect-first/skill" ~/.claude/skills/architect-first
+```
+
+Use one or the other: with both, the skill shows up twice. To try the plugin build without installing it, run `claude --plugin-dir ./skill`. To check the manifests, run `claude plugin validate .`.
+
+How it's packaged:
+- `.claude-plugin/marketplace.json` at the repo root lists one plugin with source `./skill`.
+- `skill/` is the plugin root. It holds `.claude-plugin/plugin.json` and `SKILL.md` directly, so it loads as a single skill.
+- `SKILL.md` finds its CLI through `${CLAUDE_SKILL_DIR}`, so the same files work as a plugin and as a linked personal skill.
+
+---
+
+## Usage
+
+In any project, inside Claude Code:
+
+| Command | What happens |
+|---|---|
+| `/architect-first` | Picks up where the project left off. It starts at *discover* if there is no `.architect/` folder yet. |
+| `/architect-first discover` | Clarify the goal, scope, out-of-scope items and constraints → `.architect/requirements.md` |
+| `/architect-first research [need]` | Build or use a library? Candidates are checked for stars, last release, license, deprecated/archived → `.architect/research.md` |
+| `/architect-first design` | Define modules, layers and dependencies (no types or API yet) |
+| `/architect-first specify` | Define every type, function signature, behavior, error, event and invariant |
+| `/architect-first scaffold` | Generate contracts, stubs and test todos; the typecheck must pass |
+| `/architect-first verify` | Check consistency between the blueprint and the code |
+| `/architect-first implement <module>` | Implement one module against its frozen contract |
+| `/architect-first audit` | Look for architectural drift and workarounds |
+| `/architect-first status` | Summarize progress and what's ready next |
+
+You can also just say "let's architect this first" and the skill triggers on its own.
+
+### Approval gates
+
+Claude stops and waits for you at these points:
+
+1. **After discover**: you confirm what is in scope and what is not.
+2. **After research**: you approve the library choices (e.g. "validation → zod; email → port + resend; dates → build"). If an iteration needs no new library, there's no separate gate; it's reported at the design gate.
+3. **After design**: you approve the module map (`af graph` output plus one line per module). For a small iteration (at most 2 new modules, only additive changes) this is combined with the specify gate.
+4. **After specify**: you review `.architect/ARCHITECTURE.md`, and on your approval Claude runs `af approve`. **This freezes the contracts.**
+5. **During implement**: if a contract turns out to be wrong, Claude stops and writes a *contract change request* instead of working around it. Nothing changes until you approve it.
+
+---
+
+## The blueprint
+
+`.architect/blueprint.json` is the **single source of truth** for your system's architecture and contracts. It is plain JSON, so both Claude and the `af` script can read it.
+
+The human-readable view, `.architect/ARCHITECTURE.md`, is *generated* from it (`af docs`). The `contract.ts` files in your code are *generated* from it as well (`af scaffold`). You never maintain the same information in two places.
+
+### Where it comes from
+
+`af init` creates it from `skill/templates/blueprint.empty.json`: default config plus an empty module list. It is then filled in over two phases:
+
+| Phase | What gets added to each module |
+|---|---|
+| **design** | `id`, `layer`, `kind`, `responsibility`, `dependsOn`, `status: "draft"` |
+| **specify** | `types`, `errors`, `api`, `events`, `invariants`, and `openQuestions` resolved |
+
+> **About the example:** `skill/templates/blueprint.example.json` (and its Rust twin `blueprint.example.rust.json`) contains a minimal to-do app (`events` → `task` → `todo-list`). It is only a **reference example**: it shows the *shape* of a good blueprint, and it is the fixture the tests use. It is never copied into your projects, and the skill tells Claude not to reuse its modules or names.
+
+### Structure
+
+A blueprint has three parts. The examples below use a simple **to-do app** because everyone knows what one does. In your project, the modules come from your own requirements.
+
+#### 1. `project`
+
+```json
+"project": { "name": "todo-app", "summary": "One-line description." }
+```
+
+#### 2. `config`: how code is generated and checked
+
+```jsonc
+"config": {
+  "language": "typescript",        // language adapter: typescript | rust (see "Languages")
+  "srcRoot": "src",                // module folders go here: src/<module-id>/
+  "testFramework": "bun",          // bun | vitest | jest — affects generated test imports
+  "importExtension": "",           // "" (bundler), ".js" (Node ESM), ".ts"
+  "options": {},                   // free-form, adapter/framework-specific
+  "layers": ["infrastructure", "domain", "feature", "app"],  // lowest first
+  "allowSameLayerDeps": true,      // may a feature depend on another feature?
+  "aliases": { "@/": "src/" },     // optional — lets boundary checks resolve alias imports
+  "commands": {                    // run by `af verify --run`
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test"
+  }
+}
+```
+
+**Layers** are the core architectural rule. A module may depend only on modules in its own layer or a lower one:
+
+| Layer | Contains | Example |
+|---|---|---|
+| `infrastructure` | Generic technical primitives with no business meaning; the only place for ambient side effects | event dispatcher, clock, config, logger, http client |
+| `domain` | Core concepts and rules, plus **ports** (interfaces) for what the business needs from outside | Task, User; `task-store` port |
+| `feature` | Use cases built from the domain; depend on ports, never implementations | todo-list, auth, notifications |
+| `app` | The edge: entry points, **port implementations**, **composition roots** | HTTP API, CLI, `task-store-postgres`, `app` |
+
+So the `http-api` (app) may use `todo-list` (feature), but `todo-list` may never import `http-api`. Core logic stays independent of how it's exposed, and integrations can't grow their own copies of it. Because port implementations live in `app`, the layer rule also makes it impossible for a feature to depend on a concrete database adapter.
+
+#### 3. `modules`: the building blocks
+
+**After design**, a module is just its place in the architecture:
+
+```json
+{
+  "id": "todo-list",
+  "layer": "feature",
+  "kind": "service",
+  "status": "draft",
+  "responsibility": "Add, complete and list tasks.",
+  "dependsOn": ["events", "task"]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | kebab-case name; also the folder name (`src/todo-list/`) unless `path` is set |
+| `layer` | one of `config.layers` |
+| `kind` | `service` (default): a factory `createTodoList(deps)` that receives its dependencies. `library`: plain exported functions, imported directly (value types like `task`). `port`: an interface only, implemented elsewhere. `composition`: generated wiring. See [Dependency injection](#dependency-injection) |
+| `implements` | (service) the port this module implements; its API is the port's |
+| `uses` | (service) per dependency, the members actually used, e.g. `{ "events": ["emit"] }` |
+| `subscribes` | (service) events from other modules it reacts to, e.g. `[{ "event": "task.added", "from": "todo-list" }]`; validated, and each gets a test todo |
+| `bindings` | (composition) port → implementing module |
+| `allowSideEffects` | exempt an edge module from the hidden-dependency warning |
+| `status` | `draft` while being designed; `approved` once you sign off (`af approve`) |
+| `responsibility` | one sentence; if it needs "and", it's probably two modules |
+| `dependsOn` | the only modules it may use |
+
+**After specify**, the module has a full contract:
+
+```json
+{
+  "types": [
+    { "name": "AddTaskInput", "definition": "{ title: string }" },
+    { "name": "ListFilter", "definition": "{ status?: TaskStatus }" }
+  ],
+  "errors": [{ "name": "TaskNotFoundError" }],
+  "api": [
+    {
+      "name": "complete",
+      "signature": "(id: TaskId) => Promise<Task>",
+      "doc": "Mark a task done",
+      "behaviors": [
+        "sets status done",
+        "emits task.completed",
+        "throws TaskNotFoundError for an unknown id"
+      ],
+      "throws": ["TaskNotFoundError"]
+    }
+  ],
+  "events": [{ "name": "task.completed", "payload": "{ task: Task }" }],
+  "invariants": ["task ids are unique within the list"],
+  "openQuestions": []
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `types` | every data shape used in the public API, written in the adapter's type syntax (TypeScript syntax). `Task`, `TaskId` and `TaskStatus` above come from the `task` module; that only works because `task` is in `dependsOn` |
+| `errors` | named failures a caller can act on; generated as error classes |
+| `api` | the complete public surface for the current scope |
+| `api[].signature` | a function type in the adapter's syntax; for TypeScript, `(args) => Return` |
+| `api[].behaviors` | observable, testable statements. **Each one becomes a `test.todo`** |
+| `events` | state changes other modules may react to |
+| `invariants` | rules that must always hold; these become tests too |
+| `openQuestions` | unresolved design points; **must be empty before approval** |
+| `notes` | free text, shown in the implementation brief |
+
+### What the blueprint turns into
+
+
+
+```
+blueprint.json ──af scaffold──▶ src/todo-list/
+                                 ├── contract.ts    GENERATED · regenerated on every scaffold · never edit
+                                 ├── impl.ts        stubs throwing NOT_IMPLEMENTED · you implement
+                                 ├── index.ts       public surface (other modules import only from here)
+                                 ├── testing.ts     GENERATED fakes: fakeTodoList(), fakeTodoListDeps()
+                                 └── impl.test.ts   one test.todo per behavior/invariant · you write the tests
+```
+
+The generated `contract.ts` for `todo-list` contains (abridged):
+
+```ts
+import type { EventsApi } from "../events/contract";              // service dep → injected
+import type { Task, TaskId, TaskStatus } from "../task/contract";  // types from a declared dependency
+
+export type AddTaskInput = { title: string };
+export type ListFilter = { status?: TaskStatus };
+export class TaskNotFoundError extends Error { /* … */ }
+
+export interface TodoListEvents {
+  "task.added": { task: Task };
+  "task.completed": { task: Task };
+}
+
+export interface TodoListApi {
+  /** Mark a task done
+   *  - sets status done
+   *  - emits task.completed
+   *  - throws TaskNotFoundError for an unknown id */
+  complete: (id: TaskId) => Promise<Task>;
+  // … add, getById, list
+}
+
+export interface TodoListDeps { events: EventsApi }
+```
+
+…and `impl.ts` starts as:
+
+```ts
+export function createTodoList(deps: TodoListDeps): TodoListApi {
+  return {
+    // (id: TaskId) => Promise<Task>
+    complete: async () => {
+      throw new Error("NOT_IMPLEMENTED: todo-list.complete");
+    },
+    // … add, getById, list
+  };
+}
+```
+
+The whole project compiles at this point, even though nothing works yet. That compiling skeleton is the milestone: every module, interface and dependency exists and fits together.
+
+### Changing the blueprint after approval
+
+Contracts are frozen, but they aren't fixed forever. Implementation sometimes shows that a contract is wrong. In that case:
+
+1. Claude writes a **contract change request**: the problem, the exact blueprint change it proposes, and which modules are affected.
+2. You approve it.
+3. `af reopen <id> --reason "…"` sets just that module back to draft and appends the decision to `.architect/decisions.md`.
+4. Claude makes the change with the edit commands (`af api add`, `af type add`, …), which validate before saving, then `af approve` approves only the reopened module.
+5. `af scaffold` regenerates `contract.ts`, appends tests for any new API members or subscriptions, and reports stubs missing from `impl.ts`. The typecheck flags them as well.
+
+If someone edits `contract.ts` directly, `af verify` reports it as drift. If someone edits an approved module in the blueprint without reopening it, `af verify` reports "contract changed since approval" (approval stores a contract hash).
+
+---
+
+## The `af` CLI
+
+Everything deterministic lives in `skill/scripts/af.ts`. Run it from your project root:
+
+```sh
+bun ~/.claude/skills/architect-first/scripts/af.ts <command>
+```
+
+| Command | Purpose |
+|---|---|
+| `init [name] [--language <id>]` | Create `.architect/` with an empty blueprint (language defaults applied), `requirements.md` and `decisions.md` |
+| `languages` | List the available language adapters |
+| `languages new <id> --ext <ext> [--detect file,…]` | Start an adapter for a new language: a compiling, registered skeleton plus the next steps |
+| `validate` | Check the blueprint: schema, layer rules, cycles, unique names, cross-module type references |
+| `approve [id…]` | Approve the given modules, or every draft module when no ids are given (prints which). Records the date and a contract hash. Refused with open questions or validation errors |
+| `reopen <id…> --reason "…"` | Approved → draft for a contract change; appends a decision entry (or requires the latest entry to name the modules) |
+| `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add` | Edit the blueprint from the command line. Each edit is validated before it is saved, approved modules are refused (reopen first), and the JSON formatting stays stable. See `af help` for the options |
+| `scaffold [id…] [--dry-run] [--include-drafts]` | Generate or refresh contracts; create stubs, index and tests if missing |
+| `status` | Per-module state, read from the code: `designed → scaffolded → in-progress → implemented → complete`, plus remaining end-to-end flow todos |
+| `progress` | Progress bars and an overall percentage: contracts approved (15), skeleton generated (10), functions implemented (40), tests written (25), end-to-end flows (10). Rounded down; empty stages are left out. `--line` prints one line for a status line. `status` includes the bars. |
+| `next` | Modules whose dependencies are done, i.e. what to implement next (these can run in parallel) |
+| `context <id>` | The implementation brief for one module: its contract, the dependency signatures inlined, its files and the rules |
+| `verify [--run]` | Blueprint validity + contract drift + import boundaries (+ typecheck/test commands) |
+| `libs search <query…>` | Candidate packages from npm or crates.io, sorted by downloads, each with a health verdict |
+| `libs check <pkg…>` | Evidence per package: ✓/!/✗, version, GitHub stars, last release, downloads, license, reasons |
+| `libs add <pkg> --purpose "…" [--modules a,b]` | Record an approved library with its evidence and allow modules to import it (refuses ✗ without `--force`) |
+| `libs audit [--update]` | Re-check every declared library; `--update` refreshes the stored evidence |
+| `graph [--mermaid]` | Dependency order, or a Mermaid diagram |
+| `docs` | Generate `.architect/ARCHITECTURE.md` |
+
+### What `verify` enforces
+
+| Check | Catches |
+|---|---|
+| Blueprint | layer violations, cycles, undeclared dependencies, duplicate names, malformed signatures, invalid event subscriptions and flows; approved contracts changed without `af reopen` (warning) |
+| Contracts | a `contract.ts` that no longer matches the blueprint |
+| Boundaries | imports of modules not in `dependsOn`; imports into another module's internals (anything other than its `index`/`contract`). Test files may also use the public surface of same- or lower-layer modules |
+| Injection | runtime imports of a service instead of receiving it via `deps`; production code importing another module's fakes |
+| Packages | third-party imports the module doesn't list in `packages` (once `blueprint.libraries` exists; tests exempt) |
+| Libraries | library evidence older than 6 months (warning; run `af libs audit --update`) |
+| Hidden dependencies | ambient side effects outside infrastructure: `Date.now()`, `process.env`, `fetch(`… (warning) |
+| Subscriptions | an implemented module whose code never mentions an event it subscribes to (warning) |
+| Orphans | files under `srcRoot` that belong to no module (reported as a warning; Rust `main.rs`, `lib.rs`, `bin/*` are exempt) |
+| Progress | stubs, test todos and end-to-end flow todos remaining |
+| Commands | typecheck/test failures (only the last 40 lines are shown, to save tokens) |
+
+---
+
+## Files in a project using the skill
+
+```
+.architect/
+  requirements.md     goal, scope, out-of-scope, constraints, flows, open questions
+  blueprint.json      architecture + contracts (source of truth)
+  decisions.md        append-only log of contract/architecture changes
+  ARCHITECTURE.md     generated human-readable view — don't edit
+src/<module>/         file names depend on the adapter
+  contract.ts         generated (composition roots: generated wiring)
+  testing.ts          generated fakes (services and ports)
+  impl.ts             yours (not for ports/composition roots)
+  index.ts            yours (created once)
+  impl.test.ts        yours (created once; new tests appended on contract changes)
+```
+
+---
+
+## Dependency injection
+
+Dependency injection is a **requirement** of the skill, not a suggestion. It's what lets each module be developed, tested, replaced and reused independently, and it's what makes one-module-at-a-time implementation possible.
+
+| Principle | Purpose | How architect-first enforces it |
+|---|---|---|
+| **Dependency Injection** (technique) | Controls how dependencies enter components | Services are factories `create<X>(deps)`. `verify` fails if a module imports a service at runtime instead of receiving it via `deps`. Only types and errors may be imported from a service's `contract` |
+| **Dependency Inversion** (principle) | High-level logic is independent of implementation details | Features depend on **ports** (`kind: "port"`). Implementations declare `implements` and live in the `app` layer, so the layer rule forbids features from depending on them. `validate` also rejects depending on an implementation directly |
+| **Interface Segregation** | Contracts stay small and focused | `uses` narrows each dependency to the members actually called (`Pick<EventsApi, "emit">`). `validate` warns about APIs with more than `maxApiFunctions` (default 8) functions, unless the module acknowledges it with a reason |
+| **Single Responsibility** | Components stay focused | A one-sentence `responsibility` per module, reviewed at the design gate |
+| **Composition over Inheritance** (philosophy) | Build from interchangeable parts | Capabilities come from combining injected services. A generated **composition root** is the only place that assembles them |
+
+### What you get
+
+**Ports and implementations**: swap storage, mail or payment providers without touching the feature:
+
+```jsonc
+{ "id": "task-store", "layer": "domain", "kind": "port", "api": [ /* nextId, save, get, list */ ] }
+{ "id": "task-store-memory", "layer": "app", "implements": "task-store", "dependsOn": ["task-store", "task"] }
+```
+
+**A generated composition root**: the only place where factories are called:
+
+```ts
+export function composeApp(overrides: Partial<AppContainer> = {}): AppContainer {
+  const events = overrides.events ?? createEvents({});
+  const clock = overrides.clock ?? createClock({});
+  const taskStore = overrides.taskStore ?? createTaskStoreMemory({});   // port bound here
+  const todoList = overrides.todoList ?? createTodoList({ events, clock, taskStore });
+  return { events, clock, taskStore, todoList };
+}
+```
+
+Because it's generated from the dependency graph, wiring can't go out of date. To use Postgres in production and memory in tests, declare two composition roots with different `bindings`, or pass `overrides`.
+
+**Generated fakes** for isolated tests. Unstubbed members throw, so a test shows exactly which collaborations it relies on:
+
+```ts
+const todoList = createTodoList(fakeTodoListDeps({
+  clock: fakeClock({ now: () => new Date("2026-01-01") }),
+}));
+// todoList.add() calling deps.taskStore.save without a stub →
+//   Error: fake task-store.save was called but not stubbed
+```
+
+**No hidden dependencies.** `verify` warns when domain or feature code reaches for ambient state: `Date.now()`, `new Date()`, `process.env`, `Math.random()`, `crypto.randomUUID()`, `fetch(`, `localStorage`. These belong in infrastructure services (a clock, config, id generator, http client) that are injected and therefore fakeable.
+
+---
+
+## Library research
+
+Before design, the **research** phase decides, for each *generic* capability in scope (validation, dates, HTTP, database, auth, email…), whether to build it or use a library. Core business logic is always built. Claude names the well-known candidates, and the script collects the evidence so no tokens are spent browsing:
+
+```
+$ af libs check zod yup valibot superstruct
+✓ zod          4.6.7   ★45k   rel 2026-10-12  434.7M/wk  MIT
+! yup          1.7.1   ★24k   rel 2025-09-21  15.2M/wk   MIT  last release 14 months ago (repo still active)
+✓ valibot      1.5.0   ★9.2k  rel 2026-09-09  33.7M/wk   MIT
+✗ superstruct  2.0.2   ★7.1k  rel 2024-07-06  8.9M/wk    MIT  last release 29 months ago
+```
+
+- **Verdicts.** ✗ means deprecated, archived, or no release for a long time. ! means old release, few stars, license outside policy or no TS types. Thresholds are set in `config.libraryPolicy` (default: at least 500 stars, a release within 12 months, permissive licenses).
+- **Sources.** Data comes from npm or crates.io plus GitHub. `gh api` is used when you're logged in, otherwise the public API. Only package names and your search words are sent.
+- **Monorepos.** When a package lives in a larger repo, its stars belong to that whole repo. These are labeled, so judge them by downloads instead.
+
+Choices are recorded in `.architect/research.md` (candidates, decision, reason) and approved by you. `af libs add` then stores them in `blueprint.libraries` with the evidence and the date checked.
+
+From then on:
+- **Every module lists the packages it may import** (`"packages": ["zod"]`), and `af verify` fails on any other third-party import.
+- **I/O libraries go behind ports.** A library like `resend` is imported only by `mailer-resend`, the implementation of the `mailer` port. Domain and feature code never see it, and it stays fakeable and replaceable.
+- **Implementers can't add dependencies on their own.** `af context` lists the allowed packages. Needing a new one is a contract change request, which goes back through research.
+- **`af libs audit` re-checks your libraries later** and flags any that became deprecated or archived, or stopped being released.
+
+---
+
+## Languages
+
+All language-specific behavior lives in **language adapters**, selected by `config.language`. The core (blueprint, validation, graph, gates, status, boundaries, phase instructions) works the same for every language.
+
+| Adapter | Generates | Contract enforcement |
+|---|---|---|
+| `typescript` | `.ts`: `type`s, `interface`s, error classes, factory/function stubs | `tsc`: missing API members and library exports are compile errors |
+| `rust` | one crate, a Rust module per blueprint module (`src/todo_list/{contract,imp,mod,testing,tests}.rs`) plus a generated `src/lib.rs`: structs, enums, error types, `Send + Sync` traits, `Arc<dyn Trait>` injection, closure-based fakes | `cargo check`: missing trait methods and library functions are compile errors |
+
+```sh
+af init my-app --language rust    # then: cargo init --lib (keep Cargo.toml; af generates src/lib.rs)
+```
+
+The blueprint is the same for every language. Only the syntax of `signature`, `definition` and `payload` changes, so it matches the target language. See [`templates/blueprint.example.rust.json`](skill/templates/blueprint.example.rust.json) and the Rust section of [`reference/blueprint.md`](skill/reference/blueprint.md).
+
+What changes for Rust:
+- Pending tests are `#[ignore = "todo"]`.
+- Stubs are `todo!("NOT_IMPLEMENTED: …")`.
+- Fakes are built with `fake_clock().on_now(|| t)`.
+- Composition is `compose_app(AppOverrides { clock: Some(…), ..Default::default() })`.
+- Rust has no `Pick` for traits, so `uses` is enforced in tests: the fakes in `fake_<x>_deps()` panic with "not in its uses" when an unlisted member is called.
+
+### Adding a language or framework
+
+Each adapter is one file implementing the `LanguageAdapter` interface. The quickest start is `/architect-first new-language <id>`: Claude builds the adapter step by step (`skill/phases/new-language.md`). By hand:
+
+1. Run `af languages new <id> --ext <ext> [--detect go.mod]`. It writes a compiling skeleton to `skill/scripts/lib/languages/<id>.ts` and registers it in `index.ts`. Every language-specific member throws `implement <member>` until you write it.
+2. Implement the members, and add `skill/templates/blueprint.example.<id>.json` (the to-do example in your language's syntax).
+3. Add a small fixture (import syntax, a side-effect line, naming) to `test/conformance.test.ts` and run `bun test`. The full conformance suite (scaffold, verify, status, drift, boundaries, contract growth, `next`) then runs against your adapter automatically.
+
+`af libs` only looks up npm and crates.io packages. For other languages, leave `registry` out of the adapter: research packages by hand (evidence in `research.md`), and `af libs add` records them without evidence.
+
+Frameworks can either be an option on an existing adapter (as `testFramework` is for TypeScript), or a derived adapter that spreads a base one and overrides a few methods, e.g. `{ ...typescript, id: "typescript-nestjs", renderImpl… }`.
+
+The full guide, covering the interface, the rules every adapter must follow and a Python sketch, is in [`skill/scripts/lib/languages/README.md`](skill/scripts/lib/languages/README.md).
+
+---
+
+## How it saves tokens
+
+- **No re-deriving decisions.** Architecture and contracts are stored in files, so Claude doesn't reconstruct them from code.
+- **Small implementation context.** `af context todo-list` gives Claude everything needed to implement `todo-list`, including the signatures of its dependencies, without opening other modules.
+- **Phase instructions load on demand.** `SKILL.md` is a short set of rules plus a router, and each phase's instructions sit in `skill/phases/` and load only when needed.
+- **Scripts do the mechanical work**: generating files, checking imports, counting stubs, ordering modules.
+- **Parallel implementation.** Modules listed together by `af next` are independent, so each can go to its own subagent with only its brief.
+
+---
+
+## Repository layout
+
+```
+skill/                      the skill (symlinked into ~/.claude/skills/)
+  SKILL.md                  rules + phase router
+  phases/                   discover, research, design, specify, scaffold, verify, implement, audit
+  reference/blueprint.md    compact field reference Claude reads during design/specify
+  scripts/af.ts             CLI entry
+  scripts/lib/
+    blueprint.ts            blueprint types, structural validation, graph (language-independent)
+    project.ts              full validation (structure + adapter), module file paths
+    inspect.ts              status, contract drift, import boundaries
+    libs.ts                 library research: registry search, GitHub evidence, policy verdicts
+    languages/              language adapters + registry + guide (README.md)
+  templates/                empty blueprint, requirements/decisions templates, worked example
+test/
+  core.test.ts              language-independent behavior (validation, gates, context)
+  conformance.test.ts       runs against every registered adapter
+  typecheck.test.ts         generated TS compiles; contract gaps are compile errors
+  libs.test.ts              library verdicts, package detection, third-party import enforcement (offline)
+  rust.test.ts              generated crate passes cargo check/test; gaps are compile errors (skipped without cargo)
+  iteration.test.ts         subscriptions, flows, reopen/approve, edit commands, test-import and Rust scanner rules
+```
+
+Development:
+
+```sh
+bun test            # core + adapter conformance + typecheck tests
+bun run typecheck   # typecheck the skill's scripts
+bun run af help     # run the CLI locally
+```
+
+## Limitations
+
+- Adapters ship for **TypeScript** and **Rust**. Other languages need an adapter (see [Languages](#languages)). The phases and blueprint already work for any language.
+- Rust: one crate with flat module folders (no custom `path`). For workspaces, use one blueprint per crate.
+- Generated TypeScript stubs have no parameters (`create: async () => {…}`). The type system accepts this, and the implementer adds the parameters when writing the body.
+- Boundary checks cover relative imports and configured aliases (TypeScript) and `crate::`/`super::` paths (Rust). Package imports aren't restricted.

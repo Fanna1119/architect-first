@@ -1,0 +1,16 @@
+{
+  "name": "architect_first",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "af": "bun skill/scripts/af.ts"
+  }
+}
