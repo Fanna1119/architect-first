@@ -6,6 +6,32 @@ A Claude Code skill for **specification-first development**. You decide the arch
 requirements → architecture → contracts → compiling stubs → implement one module → verify
 ```
 
+You always know where the project stands. This is the example to-do app halfway through implementation, as `af status` shows it:
+
+```
+$ af status
+module                  layer           spec      state        stubs  todos
+clock                   infrastructure  approved  complete     0/1    0
+events                  infrastructure  approved  complete     0/2    0
+task                    domain          approved  complete     0/2    0
+task-store              domain          approved  complete     0/0    0
+todo-list               feature         approved  scaffolded   4/4    9
+task-store-memory       app             approved  scaffolded   4/4    5
+app                     app             approved  complete     0/0    0
+
+flows: 1 in tests/flows.test.ts, 1 todo(s)
+
+overall                  ██████████░░░░░░░░░░  52%   5/7 modules complete
+  contracts approved     ████████████████████ 100%   7/7 modules
+  skeleton generated     ████████████████████ 100%   7/7 modules
+  functions implemented  ███████░░░░░░░░░░░░░  38%   5/13 functions
+  tests written          █████████░░░░░░░░░░░  48%   13/27 tests
+  integration (flows)    ░░░░░░░░░░░░░░░░░░░░   0%   0/1 flows
+Counted from stubs and test todos; `af verify --run` shows whether it passes.
+```
+
+Every number is counted from the code and the blueprint: approved contracts, generated files, the stubs still left and the tests still marked todo. No LLM is involved in counting. How the percentage is built is under [Progress](#progress).
+
 ---
 
 ## Who this is for
@@ -325,6 +351,22 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `libs audit [--update]` | Re-check every declared library; `--update` refreshes the stored evidence |
 | `graph [--mermaid]` | Dependency order, or a Mermaid diagram |
 | `docs` | Generate `.architect/ARCHITECTURE.md` |
+
+### Progress
+
+`af status` ends with progress bars (see the example at the top of this README). `af progress` prints only the bars. `af progress --line` prints a single line, `architect-first █████░░░░░ 52% · 5/7 modules`, which fits in a Claude Code status line. Outside an architect-first project it prints nothing.
+
+How the overall percentage is built:
+
+| Stage | Counts | Weight |
+|---|---|---|
+| contracts approved | modules with `status: "approved"` | 15 |
+| skeleton generated | modules whose contract file exists | 10 |
+| functions implemented | API functions without a `NOT_IMPLEMENTED` stub | 40 |
+| tests written | behaviors, subscriptions and invariants whose test is no longer a todo | 25 |
+| integration (flows) | end-to-end flow tests that are written | 10 |
+
+A stage with nothing to count (say, a project without flows) is left out and the other weights scale up. The percentage is rounded down, so 100% means nothing is left to fill in. It measures how much is filled in, not whether it works: `af verify --run` is what tells you the code compiles and the tests pass. `task-store` and `app` count as complete right away because a port and a composition root have nothing to implement.
 
 ### What `verify` enforces
 
