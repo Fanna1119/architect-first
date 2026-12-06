@@ -15,8 +15,6 @@ A short, step-by-step guide. You talk to Claude; Claude runs the `af` script. Yo
    Working on the skill itself? Clone the repo and link the folder instead: `ln -s /path/to/architect_first/skill ~/.claude/skills/architect-first`. Don't do both.
 3. **Restart Claude Code** (or run `/reload-plugins`). Type `/` and check that `architect-first` appears.
 
-Optional: log in with `gh auth login`. Library research then uses your GitHub limit (5000 requests/hour) instead of the anonymous one (60/hour).
-
 ---
 
 ## Part 2: Start a project
@@ -114,6 +112,16 @@ These steps are the same for both languages. Each one ends with you approving so
 9. **Change something later?** Just say so ("add a due date to tasks"). Claude reopens only the affected module (`af reopen task --reason "…"`, which logs the decision), updates the blueprint, re-approves just that module, regenerates, and only then changes the code. It never edits a contract by hand.
    Small iterations (no new libraries, at most 2 new modules) have fewer stops: research and design fold into the next gate.
 
+10. **Already have a codebase?** Use refactor instead of steps 1–4:
+    ```
+    /architect-first refactor
+    ```
+    1. Claude scans the project (`af scan`): structure, cycles, duplicated code, unused or trivial packages, hidden dependencies.
+    2. It writes end-to-end tests that pin what the app does **today**.
+    3. It writes a refactor plan (`.architect/refactor.md`): what to shorten, what a library can replace, which libraries to drop, the target modules, and the migration steps.
+    4. **You:** approve the plan.
+    5. Then it migrates one module at a time. Every step keeps the tests green, so behavior never changes.
+
 ---
 
 ## Part 4: Running the script yourself (optional)
@@ -127,8 +135,11 @@ $AF status                 # what's done, what's stubbed
 $AF progress               # progress bars and overall percentage
 $AF next                   # what can be implemented next
 $AF verify --run           # full check incl. typecheck + tests
-$AF libs check zod yup     # health of packages (npm)
-$AF libs check serde anyhow --registry crates   # same for Rust crates
+$AF libs check zod yup     # health of packages (deps.dev; the project's registry)
+$AF libs search "http client"            # registry search + GitHub as a second opinion
+$AF libs check apple/swift-nio --registry git   # a repository as the package (Swift)
+$AF libs check serde anyhow --registry cargo    # Rust crates (also pypi, go, maven, nuget, rubygems)
+$AF scan                   # facts about an existing codebase (for a refactor)
 $AF graph --mermaid        # dependency diagram
 $AF docs                   # writes .architect/ARCHITECTURE.md
 ```
@@ -148,5 +159,5 @@ $AF docs                   # writes .architect/ARCHITECTURE.md
 6. **TypeScript specifics.**
    - Install the approved packages with `bun add <pkg>`.
    - Pending tests are `test.todo(...)`; stubs throw `NOT_IMPLEMENTED`.
-7. **Your language isn't supported?** Run `/architect-first new-language <id>` (e.g. `go`) in your own clone of the skill. Claude agrees the conventions with you, generates an adapter skeleton (`af languages new`), and fills it in until the built-in test suite passes. Library research (`af libs`) only covers npm and crates.io, so for other languages you research packages by hand.
+7. **Your language isn't supported?** Run `/architect-first new-language <id>` (e.g. `go`) in your own clone of the skill. Claude agrees the conventions with you, generates an adapter skeleton (`af languages new`), and fills it in until the built-in test suite passes. Library research (`af libs`) covers npm, Cargo, PyPI, Go, Maven, NuGet and RubyGems through deps.dev, plus any GitHub repository (`--registry git`, e.g. Swift packages).
 8. **Want an example?** See `skill/templates/blueprint.example.json` (TS) and `skill/templates/blueprint.example.rust.json` (Rust). Both are a tiny to-do app.

@@ -705,7 +705,7 @@ const SIDE_EFFECTS = [
 export const rust: LanguageAdapter = {
   id: "rust",
   detect: ["Cargo.toml"],
-  registry: "crates",
+  registry: "cargo",
   packageOf: (spec) => {
     const root = spec.split("::")[0]!;
     return RUST_BUILTIN_ROOTS.has(root) ? null : root;

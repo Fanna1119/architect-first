@@ -25,11 +25,12 @@ import {
   testGroups,
   topoOrder,
 } from "./lib/blueprint";
-import { ADAPTERS, adapterFor, findAdapter } from "./lib/languages";
+import { ADAPTERS, adapterFor, detectAdapters, findAdapter } from "./lib/languages";
 import { ADAPTER_TODO, isAdapterId, registerAdapter, renderAdapterSkeleton } from "./lib/languages/skeleton";
 import { bar, boundaryCheck, flowStats, projectProgress, generatedDrift, moduleStats, projectFileStates, sideEffectCheck, subscriptionCheck } from "./lib/inspect";
 import { moduleFiles, validate } from "./lib/project";
-import { type Registry, formatRow, judge, packageInfo, searchPackages } from "./lib/libs";
+import { formatScan, scanProject } from "./lib/scan";
+import { GITHUB_LANGUAGES, REGISTRIES, SEARCHABLE, formatRow, githubSearch, judge, packageInfo, searchPackages, toRegistry } from "./lib/libs";
 import { normPkg } from "./lib/blueprint";
 
 const HELP = `architect-first (af)
@@ -54,12 +55,15 @@ const HELP = `architect-first (af)
   context <id>                minimal implementation brief for one module
   verify [--run]              validate + contract drift + import boundaries (+ typecheck/tests)
   libs search <query…> [--limit n]
-                              find candidate packages in the registry, with health evidence
-  libs check <pkg…>           stars, last release, downloads, license, archived/deprecated + verdict
+                              find candidates: the registry's own search (npm, crates) plus GitHub
+                              repository search as a second opinion, each with health evidence
+  libs search … [--language L] GitHub language filter (default: the registry's, or the project's)
+  libs check <pkg…>           deprecated, last release, stars, OpenSSF scorecard, license + verdict (deps.dev)
   libs add <pkg> --purpose "…" [--modules a,b] [--force]
                               record an approved library (with evidence) and allow modules to import it
   libs audit [--update]       re-check every declared library (refresh evidence with --update)
-                              (--registry npm|crates works without a blueprint)
+                              (--registry npm|cargo|pypi|go|maven|nuget|rubygems|git works without a blueprint;
+                               git = a repository as the package, e.g. Swift: github.com/apple/swift-argument-parser)
   Blueprint edits (validated before saving; approved modules must be reopened first):
   module add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]
   api add <module> <name> --sig "…" --doc "…" [--behavior "…"]… [--throws E]…
@@ -71,6 +75,10 @@ const HELP = `architect-first (af)
   subscribe add <module> <event> --from <module> [--doc "…"]
   flow add <id> --title "…" [--step "…"]… [--modules a,b]
 
+  scan [--src dir] [--depth n] [--language id]
+                              facts about an existing codebase for a refactor (no blueprint needed):
+                              parts and their imports, cycles, unused/rarely used packages,
+                              duplicated blocks, large files, hidden dependencies, generic code
   graph [--mermaid]           dependency order (or mermaid diagram)
   docs                        write .architect/ARCHITECTURE.md (generated view)
 
@@ -101,6 +109,8 @@ const languageOpt = option("--language");
 const reasonOpt = option("--reason");
 const extOpt = option("--ext");
 const detectOpt = option("--detect");
+const srcOpt = option("--src");
+const depthOpt = option("--depth");
 const [cmd, ...args] = argv;
 const out = (s = "") => console.log(s);
 let exitCode = 0;
@@ -302,7 +312,7 @@ const commands: Record<string, () => Promise<void>> = {
     if (languageOpt && !adapter) return fail(`Unknown language "${languageOpt}". Available: ${available}`);
     if (!adapter) {
       // auto-detect from marker files; never guess when it's ambiguous or empty
-      const found = ADAPTERS.filter((a) => a.detect.some((f) => existsSync(join(root, f))));
+      const found = detectAdapters(root);
       if (found.length !== 1)
         return fail(
           found.length
@@ -317,6 +327,21 @@ const commands: Record<string, () => Promise<void>> = {
     for (const f of ["requirements.md", "research.md", "decisions.md"])
       if (!existsSync(join(dir, f))) await Bun.write(join(dir, f), Bun.file(join(templates, f)));
     out(`Created ${ARCH_DIR}/{blueprint.json,requirements.md,research.md,decisions.md} (language: ${adapter.id})`);
+  },
+
+  async scan() {
+    const root = rootOpt ?? findRoot() ?? process.cwd();
+    const bp = existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    let lang = languageOpt ? findAdapter(languageOpt) : bp ? adapterFor(bp) : undefined;
+    if (languageOpt && !lang) return fail(`Unknown language "${languageOpt}". Available: ${ADAPTERS.map((a) => a.id).join(", ")}`);
+    if (!lang) {
+      const found = detectAdapters(root);
+      if (found.length !== 1) return fail(`${found.length ? "Several languages" : "No language"} detected. Pass --language <id>: ${ADAPTERS.map((a) => a.id).join(", ")}`);
+      lang = found[0]!;
+    }
+    const src = srcOpt ?? bp?.config.srcRoot ?? lang.defaults.srcRoot ?? "src";
+    if (!existsSync(join(root, src))) return fail(`No ${src}/ directory in ${root}. Pass --src <dir>.`);
+    out(formatScan(await scanProject(root, lang, src, { depth: Number(depthOpt ?? 1) || 1 })));
   },
 
   async languages() {
@@ -755,14 +780,14 @@ const commands: Record<string, () => Promise<void>> = {
     const [sub, ...rest] = args;
     const root = rootOpt ?? findRoot();
     const bp = root && existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
-    const registry = (registryOpt ?? (bp ? adapterFor(bp).registry : undefined)) as Registry | undefined;
-    if (registryOpt && registry !== "npm" && registry !== "crates") return fail("Unknown --registry: use npm or crates");
     const lang = bp ? adapterFor(bp) : undefined;
+    const registry = toRegistry(registryOpt) ?? (registryOpt ? undefined : lang?.registry);
+    if (registryOpt && !registry) return fail(`Unknown --registry "${registryOpt}". Use one of: ${REGISTRIES.join(", ")}`);
     if (!registry && !(sub === "add" && bp && lang))
       return fail(
         lang
-          ? `af libs can't look up ${lang.id} packages (supported registries: npm, crates). Research them by hand, put the evidence in research.md, and record them with \`af libs add <pkg> --purpose "…"\`.`
-          : "Pass --registry npm|crates (or run inside a project with a blueprint)",
+          ? `af libs can't look up ${lang.id} packages (deps.dev covers ${REGISTRIES.join(", ")}). Research them by hand, put the evidence in research.md, and record them with \`af libs add <pkg> --purpose "…"\`.`
+          : `Pass --registry <${REGISTRIES.join("|")}> (or run inside a project with a blueprint)`,
       );
     const policy = bp?.config.libraryPolicy ?? {};
     const show = (infos: Awaited<ReturnType<typeof packageInfo>>[]) => {
@@ -770,10 +795,28 @@ const commands: Record<string, () => Promise<void>> = {
     };
     if (sub === "search") {
       if (!rest.length) return fail("Usage: af libs search <query…>");
-      const results = await searchPackages(registry!, rest.join(" "), Number(limitOpt ?? 8));
-      if (!results.length) return out("No results.");
-      out(`${registry} results for "${rest.join(" ")}" (✓ ok, ! check the reasons, ✗ avoid):`);
-      show(results);
+      const query = rest.join(" ");
+      const limit = Number(limitOpt ?? 8);
+      // GitHub language filter: --language, else the registry's languages, else the project's language (git: e.g. swift)
+      const languages = languageOpt ? [languageOpt] : GITHUB_LANGUAGES[registry!].length ? GITHUB_LANGUAGES[registry!] : lang ? [lang.id] : [];
+      const [found, repos] = await Promise.all([searchPackages(registry!, query, limit), githubSearch(query, languages, limit)]);
+      out(`(✓ ok, ! check the reasons, ✗ avoid)`);
+      if (SEARCHABLE.includes(registry!)) {
+        out(`\n${registry} results for "${query}":`);
+        if (found.length) show(found);
+        else out("  none");
+      }
+      out(`\nGitHub repositories for "${query}"${languages.length ? ` (${languages.join(", ")})` : ""}, by stars${SEARCHABLE.includes(registry!) ? ", as a second opinion" : ""}:`);
+      if (repos === null) out("  GitHub search unavailable (offline or rate limited; `gh auth login` raises the limit)");
+      else if (!repos.length) out("  none");
+      else show(repos);
+      if (found.length && repos?.length) {
+        const ids = new Set(repos.map((r) => r.name.toLowerCase()));
+        const both = found.filter((p) => p.project && ids.has(p.project.id.toLowerCase())).map((p) => p.name);
+        out(`\nIn both lists: ${both.join(", ") || "none"}`);
+      }
+      if (registry !== "git" && registry !== "go")
+        out(`\nGitHub results are repositories: the ${registry} package name can differ. Run \`af libs check <package>\` on the ones you consider.`);
       return;
     }
     if (sub === "check") {
@@ -800,10 +843,10 @@ const commands: Record<string, () => Promise<void>> = {
         purpose: purposeOpt,
         version: info.version,
         repository: info.repository,
-        stars: info.github?.stars,
+        stars: info.project?.stars,
+        scorecard: info.project?.scorecard,
         lastRelease: info.lastRelease?.slice(0, 10),
-        license: info.license ?? info.github?.license,
-        downloads: info.downloads,
+        license: info.license ?? info.project?.license,
         checked: new Date().toISOString().slice(0, 10),
       };
       const i = bp.libraries.findIndex((l) => normPkg(l.name) === normPkg(name));
@@ -825,10 +868,10 @@ const commands: Record<string, () => Promise<void>> = {
         infos.forEach((info, i) => {
           if (!info.found) return;
           Object.assign(libs[i]!, {
-            stars: info.github?.stars,
+            stars: info.project?.stars,
+            scorecard: info.project?.scorecard,
             lastRelease: info.lastRelease?.slice(0, 10),
-            downloads: info.downloads,
-            license: info.license ?? info.github?.license,
+            license: info.license ?? info.project?.license,
             checked: today,
           });
         });

@@ -35,7 +35,7 @@ export const python: LanguageAdapter = {
   id: "python",
   description: "Python 3.12, Protocol-based contracts, pytest",
   detect: ["pyproject.toml", "requirements.txt"],
-  // registry omitted: af libs supports npm and crates only (see "Package registries" below)
+  registry: "pypi", // deps.dev package system for af libs, or "git" for repository-identified packages (see "Package registries")
   // top-level module of an import, or null for relative imports and the standard library (STDLIB: a Set you define)
   packageOf: (spec) => (spec.startsWith(".") || STDLIB.has(spec.split(".")[0]!) ? null : spec.split(".")[0]!),
   defaults: { srcRoot: "src", testFramework: "pytest", commands: { typecheck: "mypy src", test: "pytest" } },
@@ -93,7 +93,7 @@ Add `skill/templates/blueprint.example.<id>.json` (the to-do example in your lan
 
 ### Package registries
 
-`af libs` looks up packages on npm and crates.io only. For any other language, leave `registry` out of the adapter. `af libs search` and `check` then say they can't look the package up, and `af libs add <pkg> --purpose "…"` records the library without evidence. Put the evidence (stars, last release, license) in `research.md` by hand. Everything else works as usual: `packages` per module and the import checks in `af verify` don't depend on a registry.
+`af libs` looks packages up on [deps.dev](https://deps.dev). Set `registry` to the language's package system: `npm`, `cargo`, `pypi`, `go`, `maven`, `nuget` or `rubygems`. When packages are identified by their repository (Swift Package Manager, CocoaPods on GitHub), use `git`: the repository's data on deps.dev is the evidence. `af libs search` combines the registry's own search (npm, cargo) with a GitHub repository search filtered by language. For `git`, that language is the adapter `id`, so name a Swift adapter `swift`. For any other ecosystem, leave `registry` out of the adapter. `af libs search` and `check` then say they can't look the package up, and `af libs add <pkg> --purpose "…"` records the library without evidence. Put the evidence (stars, last release, license) in `research.md` by hand. Everything else works as usual: `packages` per module and the import checks in `af verify` don't depend on a registry.
 
 ## Rules every adapter must follow
 

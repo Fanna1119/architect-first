@@ -123,12 +123,12 @@ Generated names for `id: "task-store"`:
   "libraries": [                         // approved packages; present (even empty) = imports are enforced
     { "name": "zod", "purpose": "validate input at the API boundary",
       "version": "4.6.7", "repository": "…", "stars": 45000, "lastRelease": "2026-10-12",
-      "license": "MIT", "downloads": 434700000, "checked": "2026-12-03" }   // evidence: written by `af libs add`
+      "license": "MIT", "scorecard": 5.1, "checked": "2026-12-03" }   // evidence: written by `af libs add`
   ],
   "modules": [{ "id": "todo-list", "packages": ["zod"] /* … */ }]
 }
 ```
 - `af validate` checks that every `packages` entry is in `libraries`, every library has a purpose, warns when a library has no evidence or no module uses it, and compares names case-insensitively with `-` and `_` treated as equal.
 - `af verify` fails when a source file imports a package its module doesn't list. Builtins (`node:*`, `bun:*`, Node core modules, Rust `std`/`core`/`alloc`) and test files are exempt.
-- `af libs check` verdicts: ✗ deprecated, archived, or no release for over 2× `maxMonthsSinceRelease`. ! old release, stars below `minStars`, license outside `licenses`, no TS types, or no GitHub repo.
+- `af libs check` verdicts (evidence from deps.dev): ✗ deprecated, repository archived (GitHub search results), or no release for over 2× `maxMonthsSinceRelease`. ! old release, stars below `minStars`, no repository activity in 90 days, license outside `licenses`, or no known source repository. For `git` (repository-only) evidence, the last push replaces the last release.
 

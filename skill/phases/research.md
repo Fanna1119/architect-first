@@ -24,19 +24,21 @@ Skip trivial needs. If something is under ~30 lines on the standard library, wri
 
 For each generic capability:
 1. List 2–4 candidates. Use the ones you already know are established, plus a registry search:
-   `$AF libs search "<capability words>"`. Results are sorted by downloads. Registry relevance is noisy, so always add the well-known names yourself.
-2. Get the evidence in one call: `$AF libs check <a> <b> <c>`.
-   - Each line shows the verdict, version, GitHub stars, last release date, downloads, license and reasons. Use these numbers. Don't browse GitHub or npm pages to collect them.
-   - **✗ reject**: deprecated, repo archived, or no release for over 2× the policy window. Don't propose it.
-   - **! warn**: old release, few stars, license outside the policy, or (npm) no TypeScript types. It's usable only with a stated reason.
-   - **"(stars are for the whole … repo)"**: a monorepo package. Judge it by downloads instead.
+   `$AF libs search "<capability words>"`. It shows two lists: the registry's own search (npm and Cargo) and GitHub repositories in the project's language, as a second opinion, plus the names both agree on. GitHub results are repositories, so look up the package name before checking it. Registry relevance is noisy, so always add the well-known names yourself.
+   - Swift and other ecosystems deps.dev doesn't index: `--registry git`. The repository is the package (`$AF libs check apple/swift-argument-parser --registry git`).
+2. Get the evidence in one call: `$AF libs check <a> <b> <c>`. It comes from deps.dev.
+   - Each line shows the verdict, version, stars, last release date, OpenSSF Scorecard score, license and reasons. Use these numbers. Don't browse GitHub or registry pages to collect them.
+   - **✗ reject**: deprecated, or no release for over 2× the policy window. Don't propose it.
+   - **! warn**: old release, few stars, no repository activity in 90 days (this is also how archived repos show up), or a license outside the policy. It's usable only with a stated reason.
+   - **"(stars are for the whole … repo)"**: a monorepo package. The stars describe the project, not this package.
+   - Check TypeScript types yourself when it matters (the numbers don't cover them).
    - The thresholds are in `config.libraryPolicy`: `minStars` (default 500), `maxMonthsSinceRelease` (12) and `licenses`.
 3. If web search is available, use it only for what the numbers can't show: known security issues, whether the library supports the project's runtime (Bun, edge, SSR, `no_std`), and whether a big breaking release is coming.
 
 Choose on:
 - **fit**: covers the need without a lot of glue
 - **health**: active releases and maintainers
-- **adoption**: stars and downloads
+- **adoption**: stars
 - **license**
 - **footprint**: dependencies and size, especially in browser bundles
 - **typing quality**

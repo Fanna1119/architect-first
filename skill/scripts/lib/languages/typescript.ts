@@ -1,4 +1,5 @@
-import { type Blueprint, type Module, apiOf, camel, getModule, hasApi, injectedDeps, kindOf, pascal } from "../blueprint";
+import { join } from "node:path";
+import { type Blueprint, type Module, apiOf, camel, getModule, hasApi, injectedDeps, kindOf, normPkg, pascal } from "../blueprint";
 import {
   ES_ENTRYPOINTS,
   ES_SIDE_EFFECTS,
@@ -174,6 +175,14 @@ export const typescript: LanguageAdapter = {
   detect: ["tsconfig.json", "package.json"],
   registry: "npm",
   packageOf: esPackageOf,
+  async declaredPackages(root) {
+    const f = Bun.file(join(root, "package.json"));
+    if (!(await f.exists())) return null;
+    const pkg = await f.json().catch(() => null);
+    if (!pkg) return null;
+    const tables = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+    return new Set(tables.flatMap((t) => Object.keys(pkg[t] ?? {})).map(normPkg));
+  },
   description: "TypeScript (ESM). Contracts as types + interfaces; impl completeness and wiring enforced by tsc.",
   defaults: {
     srcRoot: "src",

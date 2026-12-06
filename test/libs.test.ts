@@ -1,6 +1,6 @@
 /** Library research + third-party import enforcement. Offline: no network calls (set AF_NETWORK=1 for a live smoke test). */
 import { describe, test, expect } from "bun:test";
-import { type PackageInfo, githubSlug, judge, packageInfo } from "../skill/scripts/lib/libs";
+import { type PackageInfo, fromGithubRepo, judge, packageInfo, repoId, toRegistry } from "../skill/scripts/lib/libs";
 import { esPackageOf } from "../skill/scripts/lib/languages/es-common";
 import { rust } from "../skill/scripts/lib/languages/rust";
 import { validate } from "../skill/scripts/lib/project";
@@ -14,41 +14,62 @@ const healthy: PackageInfo = {
   version: "2.0.0",
   lastRelease: "2026-10-01",
   license: "MIT",
-  downloads: 1_000_000,
   deprecated: null,
-  repository: "git+https://github.com/acme/good-lib.git",
-  types: "bundled",
-  github: { slug: "acme/good-lib", stars: 12_000, pushedAt: "2026-11-20", archived: false, openIssues: 40 },
+  repository: "https://github.com/acme/good-lib",
+  project: { id: "github.com/acme/good-lib", stars: 12_000, openIssues: 40, scorecard: 6.2, maintained: 10 },
 };
+const proj = (p: Partial<NonNullable<PackageInfo["project"]>>) => ({ project: { ...healthy.project!, ...p } });
 const v = (p: Partial<PackageInfo>, policy = {}) => judge({ ...healthy, ...p }, policy, NOW);
 
 describe("judge (library policy)", () => {
   test("healthy package passes", () => expect(v({}).level).toBe("ok"));
-  test("deprecated, archived or long-dead packages are rejected", () => {
+  test("deprecated or long-dead packages are rejected", () => {
     expect(v({ deprecated: "use X" }).level).toBe("reject");
-    expect(v({ github: { ...healthy.github!, archived: true } }).level).toBe("reject");
     expect(v({ lastRelease: "2023-01-01" }).level).toBe("reject");
     expect(v({ found: false }).level).toBe("reject");
   });
   test("weak signals are warnings with reasons", () => {
-    const r = v({ lastRelease: "2025-08-01", github: { ...healthy.github!, stars: 40 }, license: "GPL-3.0", types: "none" });
+    const r = v({ lastRelease: "2025-08-01", ...proj({ stars: 40, maintained: 0 }), license: "GPL-3.0" });
     expect(r.level).toBe("warn");
-    expect(r.reasons.join("; ")).toMatch(/months ago.*40 stars.*GPL-3.0 not in policy.*no TypeScript types/);
+    expect(r.reasons.join("; ")).toMatch(/months ago; 40 stars.*no commits or issue activity in 90 days; license GPL-3.0 not in policy/);
+    expect(v({ lastRelease: "2025-08-01" }).reasons[0]).toContain("(repo still active)");
+    expect(v({ project: null }).reasons).toEqual(["repo stats unknown"]);
   });
   test("policy thresholds come from config.libraryPolicy", () => {
-    expect(v({ github: { ...healthy.github!, stars: 300 } }).level).toBe("warn");
-    expect(v({ github: { ...healthy.github!, stars: 300 } }, { minStars: 100 }).level).toBe("ok");
+    expect(v(proj({ stars: 300 })).level).toBe("warn");
+    expect(v(proj({ stars: 300 }), { minStars: 100 }).level).toBe("ok");
   });
   test("monorepo stars are noted but don't lower the verdict", () => {
-    const r = v({ name: "@tanstack/react-query", github: { ...healthy.github!, slug: "TanStack/query" } });
+    const r = v({ name: "@tanstack/react-query", ...proj({ id: "github.com/TanStack/query" }) });
     expect(r.level).toBe("ok");
     expect(r.notes[0]).toContain("whole TanStack/query repo");
   });
-  test("github slugs are parsed from registry repository fields", () => {
-    expect(githubSlug("git+https://github.com/colinhacks/zod.git")).toBe("colinhacks/zod");
-    expect(githubSlug("https://github.com/serde-rs/serde")).toBe("serde-rs/serde");
-    expect(githubSlug("github:a/b")).toBe("a/b");
-    expect(githubSlug("https://gitlab.com/a/b")).toBeNull();
+  test("repository-level evidence (git): archived is rejected, the last push stands in for releases", () => {
+    const repo = (p: Partial<NonNullable<PackageInfo["project"]>>) =>
+      judge({ name: "github.com/acme/kit", registry: "git", found: true, license: "MIT", project: { ...healthy.project!, id: "github.com/acme/kit", scorecard: undefined, maintained: undefined, pushedAt: "2026-11-01", ...p } }, {}, NOW);
+    expect(repo({}).level).toBe("ok");
+    expect(repo({ archived: true }).reasons).toContain("repository archived");
+    expect(repo({ pushedAt: "2025-08-01" }).reasons).toEqual(["last push 16 months ago"]);
+    expect(repo({ pushedAt: "2023-01-01" }).level).toBe("reject");
+    expect(repo({ pushedAt: undefined }).level).toBe("ok"); // deps.dev project data: no push date, no age verdict
+    expect(v(proj({ archived: true })).level).toBe("reject");
+  });
+  test("GitHub search items become repository evidence", () => {
+    const p = fromGithubRepo({ full_name: "apple/swift-argument-parser", html_url: "https://github.com/apple/swift-argument-parser", stargazers_count: 3822, open_issues_count: 163, archived: false, pushed_at: "2026-11-30T16:39:58Z", license: { spdx_id: "Apache-2.0" }, description: "Argument parsing" });
+    expect(p).toMatchObject({ name: "github.com/apple/swift-argument-parser", registry: "git", license: "Apache-2.0", project: { stars: 3822, archived: false } });
+    expect(fromGithubRepo({ full_name: "a/b", license: { spdx_id: "NOASSERTION" } }).license).toBeUndefined();
+  });
+  test("repository ids from URLs and shorthands", () => {
+    for (const s of ["apple/swift-nio", "github.com/apple/swift-nio", "https://github.com/apple/swift-nio.git", "git+https://github.com/apple/swift-nio", "git@github.com:apple/swift-nio.git"])
+      expect(repoId(s)).toBe("github.com/apple/swift-nio");
+    expect(repoId("gitlab.com/a/b")).toBe("gitlab.com/a/b");
+  });
+  test("registry names: deps.dev systems plus aliases", () => {
+    expect(toRegistry("swift")).toBe("git");
+    expect(toRegistry("crates")).toBe("cargo");
+    expect(toRegistry("PyPI")).toBe("pypi");
+    expect(toRegistry("golang")).toBe("go");
+    expect(toRegistry("packagist")).toBeUndefined();
   });
 });
 
@@ -124,8 +145,79 @@ describe("third-party import enforcement", () => {
   });
 });
 
-test.skipIf(!process.env.AF_NETWORK)("live: registries and GitHub answer", async () => {
-  const [z, s] = await Promise.all([packageInfo("npm", "zod"), packageInfo("crates", "serde")]);
-  expect(z.found && s.found).toBe(true);
-  expect(z.github?.stars).toBeGreaterThan(1000);
+describe("deps.dev responses", () => {
+  // recorded shapes of api.deps.dev/v3 (trimmed), served by a stubbed fetch
+  const responses: Record<string, unknown> = {
+    "/v3/systems/npm/packages/request": {
+      packageKey: { system: "NPM", name: "request" },
+      versions: [
+        { versionKey: { version: "2.88.0" }, publishedAt: "2018-08-10T00:00:00Z", isDefault: false, isDeprecated: true, deprecatedReason: "old" },
+        { versionKey: { version: "2.88.2" }, publishedAt: "2020-02-11T16:35:36Z", isDefault: true, isDeprecated: true, deprecatedReason: "request has been deprecated" },
+      ],
+    },
+    "/v3/systems/npm/packages/request/versions/2.88.2": {
+      publishedAt: "2020-02-11T16:35:36Z",
+      isDeprecated: true,
+      deprecatedReason: "request has been deprecated",
+      licenses: ["Apache-2.0"],
+      relatedProjects: [
+        { projectKey: { id: "github.com/request/request" }, relationType: "ISSUE_TRACKER" },
+        { projectKey: { id: "github.com/request/request" }, relationType: "SOURCE_REPO" },
+      ],
+    },
+    "/v3/projects/github.com%2Frequest%2Frequest": {
+      starsCount: 25476,
+      openIssuesCount: 130,
+      license: "Apache-2.0",
+      description: "Simplified HTTP request client.",
+      scorecard: { overallScore: 3.4, checks: [{ name: "Maintained", score: 0 }] },
+    },
+  };
+  const realFetch = globalThis.fetch;
+  const seen: string[] = [];
+  const stub = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    seen.push(String(input) + " " + JSON.stringify(init?.headers));
+    const body = responses[url.pathname];
+    return new Response(body ? JSON.stringify(body) : "{}", { status: body ? 200 : 404 });
+  }) as typeof fetch;
+
+  test("default version, deprecation, license, source repo, stars and scorecard", async () => {
+    globalThis.fetch = stub;
+    try {
+      const p = await packageInfo("npm", "request");
+      expect(p).toMatchObject({
+        found: true,
+        version: "2.88.2",
+        lastRelease: "2020-02-11T16:35:36Z",
+        deprecated: "request has been deprecated",
+        license: "Apache-2.0",
+        repository: "https://github.com/request/request",
+        description: "Simplified HTTP request client.",
+        project: { id: "github.com/request/request", stars: 25476, scorecard: 3.4, maintained: 0 },
+      });
+      expect(judge(p, {}, NOW).level).toBe("reject");
+      expect((await packageInfo("npm", "nope")).found).toBe(false);
+      // git: the repository's project data is the evidence
+      const g = await packageInfo("git", "https://github.com/request/request.git");
+      expect(g).toMatchObject({ name: "github.com/request/request", registry: "git", found: true, project: { stars: 25476, maintained: 0 } });
+      // only deps.dev, with the generic User-Agent
+      expect(seen.every((s) => s.startsWith("https://api.deps.dev/v3/") && s.includes("architect-first-cli (library research)"))).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("cli: unknown registries explain themselves", async () => {
+    const p = await project();
+    expect(p.af("libs", "check", "x", "--registry", "packagist").out).toContain('Unknown --registry "packagist". Use one of: npm, cargo, pypi');
+
+  });
+});
+
+test.skipIf(!process.env.AF_NETWORK)("live: deps.dev answers for npm, cargo and pypi", async () => {
+  const [z, s, r] = await Promise.all([packageInfo("npm", "zod"), packageInfo("cargo", "serde"), packageInfo("pypi", "requests")]);
+  expect(z.found && s.found && r.found).toBe(true);
+  expect(z.project?.stars).toBeGreaterThan(1000);
+  expect(s.license).toBeTruthy();
 }, 30_000);

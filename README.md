@@ -111,46 +111,68 @@ In any project, inside Claude Code:
 | `/architect-first implement <module>` | Implement one module against its frozen contract |
 | `/architect-first audit` | Look for architectural drift and workarounds |
 | `/architect-first status` | Summarize progress and what's ready next |
+| `/architect-first refactor` | Bring an existing codebase into this structure (see [Refactoring an existing codebase](#refactoring-an-existing-codebase)) |
 
 You can also just say "let's architect this first" and the skill triggers on its own.
 
-### Approval gates
+### Refactoring an existing codebase
 
-Claude stops and waits for you at these points:
+`/architect-first refactor` takes a project that already exists and brings it into this structure without changing what it does.
 
-1. **After discover**: you confirm what is in scope and what is not.
-2. **After research**: you approve the library choices (e.g. "validation → zod; email → port + resend; dates → build"). If an iteration needs no new library, there's no separate gate; it's reported at the design gate.
-3. **After design**: you approve the module map (`af graph` output plus one line per module). For a small iteration (at most 2 new modules, only additive changes) this is combined with the specify gate.
-4. **After specify**: you review `.architect/ARCHITECTURE.md`, and on your approval Claude runs `af approve`. **This freezes the contracts.**
-5. **During implement**: if a contract turns out to be wrong, Claude stops and writes a *contract change request* instead of working around it. Nothing changes until you approve it.
+1. **Scan.** `af scan` collects the facts without a blueprint and without reading every file:
+   - the top-level parts of `src/` and who imports whom
+   - import cycles
+   - packages that are declared but never imported, or imported by only 1–2 files
+   - duplicated blocks
+   - large files
+   - hidden dependencies (clock, env, randomness, network, storage)
+   - files whose names suggest generic code
 
----
+   `af libs check` adds the health of every dependency.
+2. **Pin the behavior.** The main user flows become end-to-end tests against the *current* code, and they must pass before anything moves. They stay green through every later step.
+3. **Plan.** `.architect/refactor.md` lists:
+   - what to shorten (duplicates, oversized files, dead code)
+   - hand-rolled code a library already does
+   - libraries to remove (unused, trivial, deprecated, or overlapping)
+   - cycles to break and dependencies to inject
+   - the target module map
+   - the ordered migration steps
 
-## The blueprint
+   You approve the plan.
+4. **Migrate.** Each step moves existing code behind a generated contract, lowest layer first. Modules can adopt a directory where it is (`"path"`), so code doesn't have to move twice. After every step the flow tests and `af verify --run` pass. Files outside any module are the legacy code that's left, and `af progress` shows how far along you are.
 
-`.architect/blueprint.json` is the **single source of truth** for your system's architecture and contracts. It is plain JSON, so both Claude and the `af` script can read it.
+A small example project with the usual problems:
 
-The human-readable view, `.architect/ARCHITECTURE.md`, is *generated* from it (`af docs`). The `contract.ts` files in your code are *generated* from it as well (`af scaffold`). You never maintain the same information in two places.
+```
+$ af scan
+Scan of src/ (typescript): 5 files (1 tests), 347 lines
 
-### Where it comes from
+Top-level parts (candidate modules), by size:
+  report     324 lines    1 files   uses: —   used by: —
+  utils       15 lines    1 files   uses: —   used by: —
+  api          6 lines    2 files   uses: db   used by: db
+  db           2 lines    1 files   uses: api   used by: api
 
-`af init` creates it from `skill/templates/blueprint.empty.json`: default config plus an empty module list. It is then filled in over two phases:
+Import cycles between parts:
+  api ↔ db
 
-| Phase | What gets added to each module |
-|---|---|
-| **design** | `id`, `layer`, `kind`, `responsibility`, `dependsOn`, `status: "draft"` |
-| **specify** | `types`, `errors`, `api`, `events`, `invariants`, and `openQuestions` resolved |
+Packages:
+  declared but never imported: moment, typescript  (some may be tools: CLIs, type packages, build plugins)
+  imported by 1–2 files: left-pad (1), lodash (1)
+  all imported: 2 (left-pad 1, lodash 1)
 
-> **About the example:** `skill/templates/blueprint.example.json` (and its Rust twin `blueprint.example.rust.json`) contains a minimal to-do app (`events` → `task` → `todo-list`). It is only a **reference example**: it shows the *shape* of a good blueprint, and it is the fixture the tests use. It is never copied into your projects, and the skill tells Claude not to reuse its modules or names.
+Duplicated blocks (≥ 8 identical lines, ignoring blank lines, brackets, imports and comments):
+   11 lines  src/report.ts:2-12  ≡  src/utils/date-format.ts:3-13
 
-### Structure
+Large files (> 300 lines):
+    324  src/report.ts
 
-A blueprint has three parts. The examples below use a simple **to-do app** because everyone knows what one does. In your project, the modules come from your own requirements.
+Hidden dependencies (ambient clock, env, randomness, network, storage):
+  db: 1× → read configuration through an injected config service
+  db: 1× → inject a clock
 
-#### 1. `project`
-
-```json
-"project": { "name": "todo-app", "summary": "One-line description." }
+Names that suggest generic code (check whether a library already does it):
+  src/utils/date-format.ts
 ```
 
 #### 2. `config`: how code is generated and checked
@@ -345,10 +367,11 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `next` | Modules whose dependencies are done, i.e. what to implement next (these can run in parallel) |
 | `context <id>` | The implementation brief for one module: its contract, the dependency signatures inlined, its files and the rules |
 | `verify [--run]` | Blueprint validity + contract drift + import boundaries (+ typecheck/test commands) |
-| `libs search <query…>` | Candidate packages from npm or crates.io, sorted by downloads, each with a health verdict |
-| `libs check <pkg…>` | Evidence per package: ✓/!/✗, version, GitHub stars, last release, downloads, license, reasons |
+| `libs search <query…> [--language L]` | Candidates from two sources, each with a health verdict: the registry's own search (npm, crates.io) and GitHub repository search filtered by language, as a second opinion. Lists the packages both agree on |
+| `libs check <pkg…>` | Evidence per package from deps.dev (npm, Cargo, PyPI, Go, Maven, NuGet, RubyGems; `--registry git` for a repository such as a Swift package): ✓/!/✗, version, stars, last release, OpenSSF score, license, reasons |
 | `libs add <pkg> --purpose "…" [--modules a,b]` | Record an approved library with its evidence and allow modules to import it (refuses ✗ without `--force`) |
 | `libs audit [--update]` | Re-check every declared library; `--update` refreshes the stored evidence |
+| `scan [--src dir] [--depth n] [--language id]` | Facts about an existing codebase for a refactor, no blueprint needed: top-level parts and their imports, cycles, unused and rarely used packages, duplicated blocks, large files, hidden dependencies, generic-looking code |
 | `graph [--mermaid]` | Dependency order, or a Mermaid diagram |
 | `docs` | Generate `.architect/ARCHITECTURE.md` |
 
@@ -459,15 +482,19 @@ Before design, the **research** phase decides, for each *generic* capability in 
 
 ```
 $ af libs check zod yup valibot superstruct
-✓ zod          4.6.7   ★45k   rel 2026-10-12  434.7M/wk  MIT
-! yup          1.7.1   ★24k   rel 2025-09-21  15.2M/wk   MIT  last release 14 months ago (repo still active)
-✓ valibot      1.5.0   ★9.2k  rel 2026-09-09  33.7M/wk   MIT
-✗ superstruct  2.0.2   ★7.1k  rel 2024-07-06  8.9M/wk    MIT  last release 29 months ago
+✓ zod          4.6.7   ★44k   rel 2026-10-12  score 5.1  MIT
+! yup          1.7.1   ★24k   rel 2025-09-21  score 3.1  MIT  last release 14 months ago; no commits or issue activity in 90 days
+✓ valibot      1.6.0   ★9.1k  rel 2026-12-04  score ?    MIT
+✗ superstruct  2.0.2   ★7.1k  rel 2024-07-06  score 3.4  MIT  last release 29 months ago; no commits or issue activity in 90 days
 ```
 
-- **Verdicts.** ✗ means deprecated, archived, or no release for a long time. ! means old release, few stars, license outside policy or no TS types. Thresholds are set in `config.libraryPolicy` (default: at least 500 stars, a release within 12 months, permissive licenses).
-- **Sources.** Data comes from npm or crates.io plus GitHub. `gh api` is used when you're logged in, otherwise the public API. Only package names and your search words are sent.
-- **Monorepos.** When a package lives in a larger repo, its stars belong to that whole repo. These are labeled, so judge them by downloads instead.
+- **Verdicts.** ✗ means deprecated or no release for a long time. ! means an old release, few stars, no repository activity in 90 days, or a license outside the policy. Thresholds are set in `config.libraryPolicy` (default: at least 500 stars, a release within 12 months, permissive licenses). `score` is the repository's [OpenSSF Scorecard](https://scorecard.dev) (0–10), shown for context.
+- **Evidence.** `check`, `add` and `audit` use [deps.dev](https://deps.dev), one public API with no account needed. It covers npm, Cargo, PyPI, Go, Maven, NuGet and RubyGems; `--registry crates` also works for Cargo. deps.dev has no download counts.
+- **Ecosystems deps.dev doesn't index** (Swift, CocoaPods…) use `--registry git` (alias `swift`): the package *is* its repository (`apple/swift-argument-parser` or a URL), and deps.dev's repository data supplies stars, license, OpenSSF score and activity. There's no release date there, so a dead repo shows up through its activity instead.
+- **Search, two layers.** deps.dev has no keyword search. `af libs search` asks the registry itself (npm or crates.io) and GitHub's repository search, filtered by the registry's languages (`--language swift` for a git search). GitHub results are repositories, so their package names can differ; it also lists the candidates both sources agree on. GitHub search results include whether a repository is archived (✗) and its last push. GitHub search uses `gh api` when you're logged in, otherwise the public API (10 searches a minute).
+- **Not covered.** deps.dev doesn't flag archived repositories. In `check` an archived repo shows up as "no commits or issue activity in 90 days", usually alongside an old release; GitHub search results do show it.
+- **Privacy.** Only package names and your search words are sent.
+- **Monorepos.** When a package lives in a larger repo, its stars belong to that whole repo. These are labeled, so don't read them as the package's own popularity.
 
 Choices are recorded in `.architect/research.md` (candidates, decision, reason) and approved by you. `af libs add` then stores them in `blueprint.libraries` with the evidence and the date checked.
 
@@ -509,7 +536,7 @@ Each adapter is one file implementing the `LanguageAdapter` interface. The quick
 2. Implement the members, and add `skill/templates/blueprint.example.<id>.json` (the to-do example in your language's syntax).
 3. Add a small fixture (import syntax, a side-effect line, naming) to `test/conformance.test.ts` and run `bun test`. The full conformance suite (scaffold, verify, status, drift, boundaries, contract growth, `next`) then runs against your adapter automatically.
 
-`af libs` only looks up npm and crates.io packages. For other languages, leave `registry` out of the adapter: research packages by hand (evidence in `research.md`), and `af libs add` records them without evidence.
+`af libs` looks packages up on deps.dev. Set the adapter's `registry` to its package system: `npm`, `cargo`, `pypi`, `go`, `maven`, `nuget` or `rubygems`, or `git` when packages are identified by their repository (Swift). For other ecosystems, leave it out: research packages by hand (evidence in `research.md`), and `af libs add` records them without evidence.
 
 Frameworks can either be an option on an existing adapter (as `testFramework` is for TypeScript), or a derived adapter that spreads a base one and overrides a few methods, e.g. `{ ...typescript, id: "typescript-nestjs", renderImpl… }`.
 
@@ -532,14 +559,15 @@ The full guide, covering the interface, the rules every adapter must follow and 
 ```
 skill/                      the skill (symlinked into ~/.claude/skills/)
   SKILL.md                  rules + phase router
-  phases/                   discover, research, design, specify, scaffold, verify, implement, audit
+  phases/                   discover, research, design, specify, scaffold, verify, implement, audit, refactor, new-language
   reference/blueprint.md    compact field reference Claude reads during design/specify
   scripts/af.ts             CLI entry
   scripts/lib/
     blueprint.ts            blueprint types, structural validation, graph (language-independent)
     project.ts              full validation (structure + adapter), module file paths
     inspect.ts              status, contract drift, import boundaries
-    libs.ts                 library research: registry search, GitHub evidence, policy verdicts
+    libs.ts                 library research: deps.dev evidence, npm/crates + GitHub search, policy verdicts
+    scan.ts                 af scan: facts about an existing codebase for a refactor
     languages/              language adapters + registry + guide (README.md)
   templates/                empty blueprint, requirements/decisions templates, worked example
 test/

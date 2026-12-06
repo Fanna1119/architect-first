@@ -26,6 +26,6 @@ The rules and the full interface are in `scripts/lib/languages/README.md` and `s
    If the toolchain is installed, add a test like `test/rust.test.ts` that does the same thing, skipped when the toolchain is missing.
 5. Fill in `config.commands` in the adapter's `defaults`, so that `af verify --run` runs the typecheck and the tests.
 
-`af libs` only supports npm and crates.io. Leave `registry` out unless the language uses one of those. Library research is then done by hand, and `af libs add` records libraries without evidence. Don't add a registry client as part of this phase.
+Set the adapter's `registry` to its deps.dev package system (`npm`, `cargo`, `pypi`, `go`, `maven`, `nuget`, `rubygems`), or to `git` when packages are identified by their repository, as with Swift. If none of those fit, leave it out: library research is then done by hand, and `af libs add` records libraries without evidence. Don't add a registry client as part of this phase.
 
 **Done when:** `bun test` passes with the new adapter registered, and a scaffold of the example blueprint passes the language's own typecheck. Report what the conventions are, and list anything the adapter can't enforce in this language. For example, Rust has no `Pick`, so it enforces `uses` in tests instead.

@@ -357,3 +357,75 @@ describe("af languages new", () => {
     expect(after.libraries[0]).toMatchObject({ name: "github.com/google/uuid", purpose: "ids" });
   });
 });
+
+describe("af scan (refactor input)", () => {
+  const messy = async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "af-scan-"));
+    const w = (p: string, t: string) => Bun.write(join(dir, p), t);
+    const block = Array.from({ length: 10 }, (_, i) => `  total = total + values[${i}] * ${i + 1};`).join("\n");
+    await w("package.json", JSON.stringify({ dependencies: { "left-pad": "1", lodash: "4", moment: "2" }, devDependencies: { typescript: "5" } }));
+    await w("tsconfig.json", "{}");
+    await w("src/api/routes.ts", `import { save } from "../db/store";\nimport pad from "left-pad";\nexport const route = () => save(pad("x", 3));\n`);
+    await w("src/db/store.ts", `import { route } from "../api/routes";\nexport const save = (x: string) => { void route; return process.env.DB + x + Date.now(); };\n`);
+    await w("src/utils/date-format.ts", `import _ from "lodash";\nexport function a(values: number[]) {\n  let total = 0;\n${block}\n  return _.round(total);\n}\n`);
+    await w("src/report.ts", `export function b(values: number[]) {\n  let total = 0;\n${block}\n  return total;\n}\n` + "// filler\n".repeat(310));
+    await w("src/api/routes.test.ts", `import { route } from "./routes";\nimport { expect } from "bun:test";\nexpect(route).toBeDefined();\n`);
+    return dir;
+  };
+  const af = (cwd: string, ...a: string[]) => {
+    const r = Bun.spawnSync(["bun", require("node:path").join(import.meta.dir, "../skill/scripts/af.ts"), ...a], { cwd, stdout: "pipe", stderr: "pipe" });
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+  };
+
+  test("typescript: parts, cycles, packages, duplicates, large files, hidden deps, generic names", async () => {
+    const dir = await messy();
+    const { code, out } = af(dir, "scan");
+    expect(code).toBe(0);
+    expect(out).toContain("Scan of src/ (typescript): 5 files (1 tests)");
+    expect(out).toMatch(/ {2}api +\d+ lines +2 files +uses: db +used by: db/);
+    expect(out).toContain("api ↔ db");
+    expect(out).toContain("declared but never imported: moment, typescript");
+    expect(out).toContain("imported by 1–2 files: left-pad (1), lodash (1)");
+    expect(out).toMatch(/1[0-2] lines {2}src\/report\.ts:\d+-\d+ {2}≡ {2}src\/utils\/date-format\.ts:\d+-\d+/);
+    expect(out).toMatch(/Large files \(> 300 lines\):\n +3\d\d {2}src\/report\.ts/);
+    expect(out).toContain("db: 1× → read configuration through an injected config service");
+    expect(out).toContain("db: 1× → inject a clock");
+    expect(out).toContain("src/utils/date-format.ts");
+    expect(out).not.toContain("src/api/routes.test.ts  ≡");
+  });
+
+  test("refactor bootstrap: init, a flow, scaffold with no modules yet", async () => {
+    const dir = await messy();
+    expect(af(dir, "init").code).toBe(0);
+    expect(af(dir, "flow", "add", "save-report", "--title", "User saves a report", "--step", "POST /report").code).toBe(0);
+    expect(af(dir, "scaffold").out).toContain("flows (tests/flows.test.ts): created, 1 pending");
+    expect(af(dir, "scan").out).toContain("Scan of src/ (typescript)");
+  });
+
+  test("rust: crate paths group by top-level module; Cargo.toml dependencies are checked", async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "af-scan-rs-"));
+    const w = (p: string, t: string) => Bun.write(join(dir, p), t);
+    await w("Cargo.toml", `[package]\nname = "x"\n\n[dependencies]\nserde = "1"\nonce_cell = "1"\n`);
+    await w("src/lib.rs", "pub mod a;\npub mod b;\n");
+    await w("src/a/mod.rs", "use crate::b::thing;\nuse serde::Serialize;\npub fn f() { thing(); let _ = std::env::var(\"X\"); }\n");
+    await w("src/b.rs", "use crate::a::f;\npub fn thing() { let _ = f; }\n");
+    const out = af(dir, "scan").out;
+    expect(out).toContain("Scan of src/ (rust): 3 files");
+    expect(out).toContain("a ↔ b");
+    expect(out).toContain("declared but never imported: once_cell");
+    expect(out).not.toContain("std");
+  });
+
+  test("no language or no source directory: clear messages", async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const dir = mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "af-scan-none-"));
+    expect(af(dir, "scan").out).toContain("No language detected. Pass --language <id>");
+    expect(af(dir, "scan", "--language", "typescript").out).toContain("No src/ directory");
+  });
+});

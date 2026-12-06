@@ -1,7 +1,7 @@
 ---
 name: architect-first
-description: Specification-first development. Turns vague requirements into an approved architecture, typed contracts, and a compiling stub skeleton BEFORE any implementation, then implements one bounded module at a time from a minimal context brief. Use when the user says "architect first", "design before code", "contract/spec first", "stub everything first", wants to plan a large system without burning tokens, invokes /architect-first, or works in a repo containing a .architect/ directory.
-argument-hint: "[discover | research [need] | design | specify | scaffold | verify | implement <module> | audit | status | new-language <id>]"
+description: Specification-first development. Turns vague requirements into an approved architecture, typed contracts, and a compiling stub skeleton BEFORE any implementation, then implements one bounded module at a time from a minimal context brief. Use when the user says "architect first", "design before code", "contract/spec first", "stub everything first", wants to plan a large system without burning tokens, wants to refactor an existing codebase into a maintainable modular structure (find duplication, replace hand-rolled code with libraries, remove pointless dependencies), invokes /architect-first, or works in a repo containing a .architect/ directory.
+argument-hint: "[discover | research [need] | design | specify | scaffold | verify | implement <module> | audit | status | refactor | new-language <id>]"
 ---
 
 # architect-first
@@ -32,7 +32,7 @@ Decide the architecture deliberately, freeze the contracts, generate the skeleto
 ```
 AF="bun ${CLAUDE_SKILL_DIR}/scripts/af.ts"
 ```
-Commands: `init [--language <id>]`, `languages [new <id> --ext <ext>]`, `libs search|check|add|audit`, `validate`, `approve [id…]` (no ids = all drafts), `reopen <id…> --reason "…"`, `scaffold [id…] [--dry-run]`, `status`, `progress [--line]`, `next`, `context <id>`, `verify [--run]`, `graph [--mermaid]`, `docs`. Run `$AF help` for details. Always run it from the target project's root.
+Commands: `init [--language <id>]`, `languages [new <id> --ext <ext>]`, `libs search|check|add|audit`, `validate`, `approve [id…]` (no ids = all drafts), `reopen <id…> --reason "…"`, `scaffold [id…] [--dry-run]`, `status`, `progress [--line]`, `next`, `context <id>`, `verify [--run]`, `scan [--src dir] [--depth n]`, `graph [--mermaid]`, `docs`. Run `$AF help` for details. Always run it from the target project's root.
 
 **Edit the blueprint with commands, not scripts:** `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add`. They validate before saving (nothing is written if the edit adds an error), refuse approved modules (reopen first), and keep the JSON formatting stable.
 
@@ -52,11 +52,13 @@ Read **only** the phase file for the current step. Don't preload the others.
 | `verify` | `phases/verify.md` | clean `af verify --run` | — |
 | `implement <id>` | `phases/implement.md` | one module implemented; at the end, real end-to-end tests for the iteration's flows | `af verify --run` green; iteration done when flow todos are 0 |
 | `audit` | `phases/audit.md` | drift / decision report | — |
+| `refactor` | `phases/refactor.md` | `.architect/refactor.md`, flow tests pinning current behavior, then the codebase migrated module by module | user confirms behavior + passing flow tests; user approves the plan (covers design); every step keeps flow tests green |
 | `new-language <id>` | `phases/new-language.md` | a language adapter in the skill, passing the conformance suite | user agrees on the conventions; done when `bun test` passes and a scaffold typechecks |
 | `status` | (none) | run `$AF status` and `$AF next`; show the progress bars in a code block, then summarize in 3 lines | — |
 
 With **no argument**:
-- If no `.architect/` exists → start `discover`.
+- If no `.architect/` exists → start `discover`. When the project already has substantial code and the user wants to restructure it rather than build something new, start `refactor` instead.
+- If `.architect/refactor.md` exists with unticked migration steps → continue `refactor` at the first open step.
 - Otherwise run `$AF status` and `$AF next`, then resume at the earliest incomplete phase. Draft modules go to `specify`, approved-but-unscaffolded ones to `scaffold`, ready ones to `implement <first from next>`.
 
 Field reference for the blueprint: `reference/blueprint.md`. Read it only in design/specify. A complete worked example is in `templates/blueprint.example.json` (TypeScript) and `templates/blueprint.example.rust.json` (Rust); signatures and types are always written in the target language's syntax. It's a tiny to-do app, and it's there to show **structure only**. Never copy its modules, names or types into a project unless the project really is a to-do app. Derive every module from the project's own `requirements.md`.
@@ -77,6 +79,7 @@ Field reference for the blueprint: `reference/blueprint.md`. Read it only in des
   requirements.md     goal, scope, out-of-scope, constraints, flows, open questions (current iteration)
   iterations/NN.md    scope and out-of-scope of earlier iterations (moved here by discover)
   research.md         build-vs-library decisions with evidence (stars, releases, license)
+  refactor.md         refactor plan: scan, behavior to preserve, findings, target modules, migration steps
   blueprint.json      machine-readable architecture + contracts (source of truth)
   decisions.md        append-only log of contract/architecture changes
   ARCHITECTURE.md     generated human view (af docs) — never edit

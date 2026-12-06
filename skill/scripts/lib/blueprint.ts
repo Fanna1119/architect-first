@@ -78,7 +78,9 @@ export type Library = {
   /** ISO date of the latest release */
   lastRelease?: string;
   license?: string;
-  /** Weekly (npm) or recent 90-day (crates) downloads */
+  /** OpenSSF Scorecard (0–10) of the source repository */
+  scorecard?: number;
+  /** Recorded by older versions (npm/crates download counts); no longer collected */
   downloads?: number;
   /** ISO date the evidence was collected */
   checked?: string;

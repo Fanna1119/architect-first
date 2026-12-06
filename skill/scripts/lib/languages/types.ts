@@ -7,6 +7,7 @@
  * and register it in ./index.ts. See ./README.md.
  */
 import type { ApiFn, Blueprint, Config, Flow, Issues, Module } from "../blueprint";
+import type { Registry } from "../libs";
 
 export type ModuleFileNames = {
   /** Generated, owned by the blueprint, regenerated on every scaffold */
@@ -29,10 +30,10 @@ export interface LanguageAdapter {
   /** Files whose presence in the project root identifies this language, for `af init` auto-detection */
   detect: string[];
   /**
-   * Package registry `af libs` searches and checks. Omit it when the language's registry isn't supported:
-   * `af libs add` then records a library without evidence (put the evidence in research.md).
+   * Package system `af libs` looks up on deps.dev (npm, cargo, pypi, go, maven, nuget, rubygems).
+   * Omit it for other ecosystems: `af libs add` then records a library without evidence.
    */
-  registry?: "npm" | "crates";
+  registry?: Registry;
   /**
    * Third-party package name for an import that didn't resolve to a project file,
    * or null for builtins/standard library (node:fs, std::…).

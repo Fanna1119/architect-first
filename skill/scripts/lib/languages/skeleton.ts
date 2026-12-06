@@ -50,7 +50,9 @@ export const ${name}: LanguageAdapter = {
   description: ${q(`${id} (adapter in progress)`)},
   // files in a project root that identify this language, for \`af init\` auto-detection
   detect: ${JSON.stringify(detect)},
-  // no registry: \`af libs\` supports npm and crates only. \`af libs add\` then records a library without evidence.
+  // registry: the deps.dev package system for \`af libs\` (npm, cargo, pypi, go, maven, nuget, rubygems),
+  // or "git" when packages are identified by their repository (Swift).
+  // Leave it out for other ecosystems: \`af libs add\` then records a library without evidence.
   packageOf: (spec: string) => todo("packageOf"), // third-party package of an import, or null for the standard library
   defaults: {
     srcRoot: "src",
