@@ -34,70 +34,9 @@ Every number is counted from the code and the blueprint: approved contracts, gen
 
 ---
 
-## Who this is for
-
-This skill is for **developers who know what they're doing** and want AI-written code that follows a deliberate system design. You are the architect: Claude proposes the modules, dependencies and contracts, and you are expected to judge them before approving.
-
-It fits if you:
-
-- can read a type signature and an interface, and will push back on a bad one
-- understand module boundaries, layering and dependency injection, or want to work strictly by them
-- are building something that will live through several iterations and should stay maintainable
-- accept a few review gates up front in exchange for control over the result
-
-It's probably not for you if you want to describe an idea and get a working app with no decisions to make, or if you're writing a throwaway script or a quick prototype. The process would only slow you down.
-
-The skill enforces structure: approved contracts, declared dependencies, import boundaries and a test slot for every specified behavior. It can't tell you whether the design is a good one. That judgment is yours.
-
----
-
-## Why this exists
-
-When you ask an AI to "build feature X", it works out the architecture, interfaces, implementation and tests all at once. Every new feature makes it revisit earlier decisions and re-read large parts of the codebase. That is slow, burns tokens, and lets the architecture drift.
-
-A developer working without AI separates those steps: requirements, then architecture, then contracts, then skeleton, then tests, and only then implementation. This skill makes Claude work the same way:
-
-- **Design decisions are made once, deliberately**, and written to a file (the blueprint).
-- **Contracts are generated from that file**, so they can't be changed casually during coding.
-- **Implementing a module needs only a small brief** (`af context <module>`), not the whole project.
-- **Deterministic work is done by a script.** Validation, code generation, dependency ordering, boundary checks and progress tracking cost no LLM tokens.
-- **Dependency injection is required.** Every unit can be developed, tested, replaced and reused on its own (see [Dependency injection](#dependency-injection)).
-
----
-
-## Installation
-
-Requirements: [Bun](https://bun.sh) installed globally. The CLI has no npm dependencies.
-
-**As a plugin (recommended).** This repository is a Claude Code plugin marketplace. In Claude Code:
-
-```
-/plugin install architect-first --marketplace Fanna1119/architect-first
-```
-
-That's the one-step form (Claude Code 2.1.275 or later). On older versions use two steps: `/plugin marketplace add Fanna1119/architect-first`, then `/plugin install architect-first@architect-first`. From a shell: `claude plugin marketplace add Fanna1119/architect-first` and `claude plugin install architect-first@architect-first`.
-
-The skill is then available as `/architect-first:architect-first`, and as plain `/architect-first` when nothing else has that name. Get updates with `claude plugin update architect-first@architect-first`. Users get a new version only when `version` in `skill/.claude-plugin/plugin.json` goes up, so bump it with every release.
-
-**From a clone, for development.** Link the skill folder, and edits in `skill/` take effect immediately:
-
-```sh
-git clone https://github.com/Fanna1119/architect-first architect-first
-ln -s "$PWD/architect-first/skill" ~/.claude/skills/architect-first
-```
-
-Use one or the other: with both, the skill shows up twice. To try the plugin build without installing it, run `claude --plugin-dir ./skill`. To check the manifests, run `claude plugin validate .`.
-
-How it's packaged:
-- `.claude-plugin/marketplace.json` at the repo root lists one plugin with source `./skill`.
-- `skill/` is the plugin root. It holds `.claude-plugin/plugin.json` and `SKILL.md` directly, so it loads as a single skill.
-- `SKILL.md` finds its CLI through `${CLAUDE_SKILL_DIR}`, so the same files work as a plugin and as a linked personal skill.
-
----
-
 ## Usage
 
-In any project, inside Claude Code:
+In any project, inside Claude Code (after [installing](#installation) the skill):
 
 | Command | What happens |
 |---|---|
@@ -173,6 +112,106 @@ Hidden dependencies (ambient clock, env, randomness, network, storage):
 
 Names that suggest generic code (check whether a library already does it):
   src/utils/date-format.ts
+```
+
+### Approval gates
+
+Claude stops and waits for you at these points:
+
+1. **After discover**: you confirm what is in scope and what is not.
+2. **After research**: you approve the library choices (e.g. "validation → zod; email → port + resend; dates → build"). If an iteration needs no new library, there's no separate gate; it's reported at the design gate.
+3. **After design**: you approve the module map (`af graph` output plus one line per module). For a small iteration (at most 2 new modules, only additive changes) this is combined with the specify gate.
+4. **After specify**: you review `.architect/ARCHITECTURE.md`, and on your approval Claude runs `af approve`. **This freezes the contracts.**
+5. **During implement**: if a contract turns out to be wrong, Claude stops and writes a *contract change request* instead of working around it. Nothing changes until you approve it.
+
+---
+
+## Who this is for
+
+This skill is for **developers who know what they're doing** and want AI-written code that follows a deliberate system design. You are the architect: Claude proposes the modules, dependencies and contracts, and you are expected to judge them before approving.
+
+It fits if you:
+
+- can read a type signature and an interface, and will push back on a bad one
+- understand module boundaries, layering and dependency injection, or want to work strictly by them
+- are building something that will live through several iterations and should stay maintainable
+- accept a few review gates up front in exchange for control over the result
+
+It's probably not for you if you want to describe an idea and get a working app with no decisions to make, or if you're writing a throwaway script or a quick prototype. The process would only slow you down.
+
+The skill enforces structure: approved contracts, declared dependencies, import boundaries and a test slot for every specified behavior. It can't tell you whether the design is a good one. That judgment is yours.
+
+---
+
+## Why this exists
+
+When you ask an AI to "build feature X", it works out the architecture, interfaces, implementation and tests all at once. Every new feature makes it revisit earlier decisions and re-read large parts of the codebase. That is slow, burns tokens, and lets the architecture drift.
+
+A developer working without AI separates those steps: requirements, then architecture, then contracts, then skeleton, then tests, and only then implementation. This skill makes Claude work the same way:
+
+- **Design decisions are made once, deliberately**, and written to a file (the blueprint).
+- **Contracts are generated from that file**, so they can't be changed casually during coding.
+- **Implementing a module needs only a small brief** (`af context <module>`), not the whole project.
+- **Deterministic work is done by a script.** Validation, code generation, dependency ordering, boundary checks and progress tracking cost no LLM tokens.
+- **Dependency injection is required.** Every unit can be developed, tested, replaced and reused on its own (see [Dependency injection](#dependency-injection)).
+
+---
+
+## Installation
+
+Requirements: [Bun](https://bun.sh) installed globally. The CLI has no npm dependencies.
+
+**As a plugin (recommended).** This repository is a Claude Code plugin marketplace. In Claude Code:
+
+```
+/plugin install architect-first --marketplace Fanna1119/architect-first
+```
+
+That's the one-step form (Claude Code 2.1.275 or later). On older versions use two steps: `/plugin marketplace add Fanna1119/architect-first`, then `/plugin install architect-first@architect-first`. From a shell: `claude plugin marketplace add Fanna1119/architect-first` and `claude plugin install architect-first@architect-first`.
+
+The skill is then available as `/architect-first:architect-first`, and as plain `/architect-first` when nothing else has that name. Get updates with `claude plugin update architect-first@architect-first`. Users get a new version only when `version` in `skill/.claude-plugin/plugin.json` goes up, so bump it with every release.
+
+**From a clone, for development.** Link the skill folder, and edits in `skill/` take effect immediately:
+
+```sh
+git clone https://github.com/Fanna1119/architect-first architect-first
+ln -s "$PWD/architect-first/skill" ~/.claude/skills/architect-first
+```
+
+Use one or the other: with both, the skill shows up twice. To try the plugin build without installing it, run `claude --plugin-dir ./skill`. To check the manifests, run `claude plugin validate .`.
+
+How it's packaged:
+- `.claude-plugin/marketplace.json` at the repo root lists one plugin with source `./skill`.
+- `skill/` is the plugin root. It holds `.claude-plugin/plugin.json` and `SKILL.md` directly, so it loads as a single skill.
+- `SKILL.md` finds its CLI through `${CLAUDE_SKILL_DIR}`, so the same files work as a plugin and as a linked personal skill.
+
+---
+
+## The blueprint
+
+`.architect/blueprint.json` is the **single source of truth** for your system's architecture and contracts. It is plain JSON, so both Claude and the `af` script can read it.
+
+The human-readable view, `.architect/ARCHITECTURE.md`, is *generated* from it (`af docs`). The `contract.ts` files in your code are *generated* from it as well (`af scaffold`). You never maintain the same information in two places.
+
+### Where it comes from
+
+`af init` creates it from `skill/templates/blueprint.empty.json`: default config plus an empty module list. It is then filled in over two phases:
+
+| Phase | What gets added to each module |
+|---|---|
+| **design** | `id`, `layer`, `kind`, `responsibility`, `dependsOn`, `status: "draft"` |
+| **specify** | `types`, `errors`, `api`, `events`, `invariants`, and `openQuestions` resolved |
+
+> **About the example:** `skill/templates/blueprint.example.json` (and its Rust twin `blueprint.example.rust.json`) contains a minimal to-do app (`events` → `task` → `todo-list`). It is only a **reference example**: it shows the *shape* of a good blueprint, and it is the fixture the tests use. It is never copied into your projects, and the skill tells Claude not to reuse its modules or names.
+
+### Structure
+
+A blueprint has three parts. The examples below use a simple **to-do app** because everyone knows what one does. In your project, the modules come from your own requirements.
+
+#### 1. `project`
+
+```json
+"project": { "name": "todo-app", "summary": "One-line description." }
 ```
 
 #### 2. `config`: how code is generated and checked
