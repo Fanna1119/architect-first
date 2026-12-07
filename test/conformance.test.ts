@@ -38,6 +38,17 @@ const FIXTURES: Record<string, Fixture> = {
     removeSig: "(id: TaskId) => Promise<void>",
     reopenSig: "(task: Task) => Task",
   },
+  // feature-app layout: same ES imports as typescript; the impl file is service.ts
+  "typescript-feature": {
+    importLine: (dir, sub, name) => `import { ${name} } from "../${dir}${sub ? `/${sub}` : ""}";\nexport const x = ${name};\n`,
+    externalImport: `import { join } from "node:path";\nexport const j = join;\n`,
+    implementedLine: "return undefined as never;",
+    sideEffectFile: "export const t = () => Date.now();\n",
+    extraTestFile: "extra.test.ts",
+    name: (n) => n,
+    removeSig: "(id: TaskId) => Promise<void>",
+    reopenSig: "(task: Task) => Task",
+  },
   rust: {
     importLine: (dir, sub, name) => `use crate::${dir}::${sub ? `${sub}::` : ""}${name};\n`,
     externalImport: "use std::path::Path;\n",

@@ -16,6 +16,33 @@ export async function listFiles(root: string, bp: Blueprint, dir: string): Promi
   return out.sort();
 }
 
+/** Glob matchers for entry points (adapter + config.entryPoints): files that belong to no module */
+function entryPointMatchers(bp: Blueprint): Bun.Glob[] {
+  return [...(adapterFor(bp).entryPoints ?? []), ...(bp.config.entryPoints ?? [])].map((g) => new Bun.Glob(g));
+}
+
+function isEntryPoint(root: string, bp: Blueprint, abs: string, matchers = entryPointMatchers(bp)): boolean {
+  const inSrc = relative(resolve(root, bp.config.srcRoot), abs).split(sep).join("/");
+  return matchers.some((g) => g.match(inSrc));
+}
+
+/** Resolves a file to the module owning it: the deepest module directory containing it */
+function ownerResolver(root: string, bp: Blueprint) {
+  const dirs = bp.modules
+    .map((m) => ({ m, abs: resolve(root, modulePath(bp, m)) }))
+    .sort((a, b) => b.abs.length - a.abs.length);
+  return (abs: string) => dirs.find((d) => abs === d.abs || abs.startsWith(d.abs + sep))?.m;
+}
+
+/** Source files owned by `m`: under its directory, not in a nested module, not an entry point */
+export async function moduleOwnFiles(root: string, bp: Blueprint, m: Module): Promise<string[]> {
+  const ownerOf = ownerResolver(root, bp);
+  const matchers = entryPointMatchers(bp);
+  return (await listFiles(root, bp, modulePath(bp, m))).filter(
+    (file) => ownerOf(file)?.id === m.id && !isEntryPoint(root, bp, file, matchers),
+  );
+}
+
 export type ModuleStats = {
   id: string;
   scaffolded: boolean;
@@ -36,7 +63,7 @@ export async function moduleStats(root: string, bp: Blueprint, m: Module): Promi
   const scaffolded = existsSync(contractAbs);
   let stubs = 0;
   let todos = 0;
-  for (const file of await listFiles(root, bp, f.dir)) {
+  for (const file of await moduleOwnFiles(root, bp, m)) {
     const text = await Bun.file(file).text();
     if (!generated.has(file)) stubs += count(text, STUB_MARKER);
     if (lang.isTestFile(file)) todos += lang.countTodos(text);
@@ -102,7 +129,7 @@ export async function sideEffectCheck(root: string, bp: Blueprint): Promise<{ fi
     if (m.layer === lowest || kindOf(m) === "composition" || m.allowSideEffects) continue;
     const f = moduleFiles(bp, m);
     const generated = new Set([join(root, f.contract), join(root, f.testing)]);
-    for (const file of await listFiles(root, bp, f.dir)) {
+    for (const file of await moduleOwnFiles(root, bp, m)) {
       if (generated.has(file) || lang.isTestFile(file)) continue;
       const text = stripComments(await Bun.file(file).text());
       for (const { pattern, hint } of patterns) {
@@ -125,7 +152,7 @@ export async function subscriptionCheck(root: string, bp: Blueprint): Promise<{ 
     const f = moduleFiles(bp, m);
     const generated = new Set([join(root, f.contract), join(root, f.testing)]);
     let code = "";
-    for (const file of await listFiles(root, bp, f.dir))
+    for (const file of await moduleOwnFiles(root, bp, m))
       if (!generated.has(file) && !lang.isTestFile(file)) code += (await Bun.file(file).text()) + "\n";
     for (const s of m.subscribes) {
       const literal = [`"${s.event}"`, `'${s.event}'`, `\`${s.event}\``].some((q) => code.includes(q));
@@ -193,10 +220,7 @@ export const bar = (done: number, total: number, width = 20) => {
 export type Violation = { file: string; spec: string; message: string };
 
 export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ violations: Violation[]; orphans: string[] }> {
-  const dirs = bp.modules
-    .map((m) => ({ m, abs: resolve(root, modulePath(bp, m)) }))
-    .sort((a, b) => b.abs.length - a.abs.length);
-  const ownerOf = (abs: string) => dirs.find((d) => abs === d.abs || abs.startsWith(d.abs + sep))?.m;
+  const ownerOf = ownerResolver(root, bp);
   const aliases = Object.entries(bp.config.aliases ?? {});
   const lang = adapterFor(bp);
   /** Default resolution: relative paths and configured alias prefixes */
@@ -211,18 +235,18 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
   const projectOwned = new Set((lang.projectFiles?.(bp) ?? []).map((f) => resolve(root, f.path)));
   const contractBase = base(lang.fileNames.contract);
   const testingBase = base(lang.fileNames.testing);
-  const entryPoints = (lang.entryPoints ?? []).map((g) => new Bun.Glob(g));
-  const srcAbs = resolve(root, bp.config.srcRoot);
+  const entryPoints = entryPointMatchers(bp);
+  const implBase = base(lang.fileNames.impl);
   // when the manifest is known, roots it doesn't declare are primitives/local names (or won't compile)
   const declared = bp.libraries ? ((await lang.declaredPackages?.(root)) ?? null) : null;
   const layerIdx = (m: Module) => bp.config.layers.indexOf(m.layer);
 
   for (const file of await listFiles(root, bp, bp.config.srcRoot)) {
-    const self = ownerOf(file);
+    const entry = isEntryPoint(root, bp, file, entryPoints);
+    const self = entry ? undefined : ownerOf(file);
     const relFile = relative(root, file);
     if (!self) {
-      const inSrc = relative(srcAbs, file).split(sep).join("/");
-      if (!projectOwned.has(file) && !entryPoints.some((g) => g.match(inSrc))) orphans.push(relFile);
+      if (!projectOwned.has(file) && !entry) orphans.push(relFile);
       continue;
     }
     const text = await Bun.file(file).text();
@@ -271,7 +295,8 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
           violations.push({ file: relFile, spec, message: `[${self.id}] imports [${other.id}]'s test doubles outside a test; fakes are for tests only` });
         continue;
       }
-      if (!lang.publicEntrypoints.includes(inner)) {
+      const compositionFactory = kindOf(self) === "composition" && inner === implBase;
+      if (!lang.publicEntrypoints.includes(inner) && !compositionFactory) {
         violations.push({ file: relFile, spec, message: `[${self.id}] reaches into [${other.id}] internals ("${inner}"); import from its index or contract` });
         continue;
       }

@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "project": {
+    "name": "todo-app",
+    "summary": "Reference example only: a minimal to-do list showing layers, dependency injection, a port with an implementation, and a composition root. Not a template to copy into projects."
+  },
+  "config": {
+    "language": "typescript-feature",
+    "srcRoot": "src",
+    "testFramework": "vitest",
+    "importExtension": "",
+    "layers": [
+      "infrastructure",
+      "domain",
+      "feature",
+      "app"
+    ],
+    "allowSameLayerDeps": true,
+    "commands": {
+      "typecheck": "bunx tsc --noEmit",
+      "test": "bun test"
+    }
+  },
+  "modules": [
+    {
+      "id": "events",
+      "layer": "infrastructure",
+      "status": "approved",
+      "responsibility": "Synchronous in-process event dispatcher.",
+      "types": [
+        {
+          "name": "EventHandler",
+          "definition": "(payload: unknown) => void | Promise<void>"
+        }
+      ],
+      "api": [
+        {
+          "name": "on",
+          "signature": "(event: string, handler: EventHandler) => () => void",
+          "doc": "Subscribe; returns an unsubscribe function",
+          "behaviors": [
+            "handler receives payload of emitted event",
+            "unsubscribe stops delivery"
+          ]
+        },
+        {
+          "name": "emit",
+          "signature": "(event: string, payload: unknown) => Promise<void>",
+          "doc": "Deliver payload to all handlers in subscription order",
+          "behaviors": [
+            "awaits async handlers in order",
+            "emitting with no handlers is a no-op"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "clock",
+      "layer": "infrastructure",
+      "status": "approved",
+      "responsibility": "Source of the current time, so time-dependent logic stays testable.",
+      "api": [
+        {
+          "name": "now",
+          "signature": "() => Date",
+          "doc": "Current time",
+          "behaviors": [
+            "returns the current time"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "task",
+      "layer": "domain",
+      "kind": "library",
+      "status": "approved",
+      "responsibility": "The Task value type and its pure state transitions.",
+      "types": [
+        {
+          "name": "TaskId",
+          "definition": "string & { readonly __brand: \"TaskId\" }"
+        },
+        {
+          "name": "TaskStatus",
+          "definition": "\"open\" | \"done\""
+        },
+        {
+          "name": "Task",
+          "definition": "{ readonly id: TaskId; title: string; status: TaskStatus; readonly createdAt: Date; completedAt: Date | null }"
+        }
+      ],
+      "errors": [
+        {
+          "name": "InvalidTitleError",
+          "doc": "Title is empty or only whitespace"
+        },
+        {
+          "name": "TaskAlreadyDoneError",
+          "doc": "Completing a task that is already done"
+        }
+      ],
+      "api": [
+        {
+          "name": "newTask",
+          "signature": "(id: TaskId, title: string, now: Date) => Task",
+          "doc": "Construct an open task",
+          "behaviors": [
+            "trims the title",
+            "rejects an empty title with InvalidTitleError",
+            "starts with status open and completedAt null"
+          ],
+          "throws": [
+            "InvalidTitleError"
+          ]
+        },
+        {
+          "name": "completeTask",
+          "signature": "(task: Task, now: Date) => Task",
+          "doc": "Return a done copy of the task",
+          "behaviors": [
+            "sets status done and completedAt to now",
+            "throws TaskAlreadyDoneError if already done",
+            "does not mutate the input"
+          ],
+          "throws": [
+            "TaskAlreadyDoneError"
+          ]
+        }
+      ],
+      "invariants": [
+        "title is never empty",
+        "completedAt is set if and only if status is done"
+      ]
+    },
+    {
+      "id": "task-store",
+      "layer": "domain",
+      "kind": "port",
+      "status": "approved",
+      "responsibility": "Persistence the to-do feature needs, independent of any storage technology.",
+      "dependsOn": [
+        "task"
+      ],
+      "api": [
+        {
+          "name": "nextId",
+          "signature": "() => Promise<TaskId>",
+          "doc": "Allocate a new unique task id",
+          "behaviors": [
+            "returns a different id on every call"
+          ]
+        },
+        {
+          "name": "save",
+          "signature": "(task: Task) => Promise<void>",
+          "doc": "Insert or replace a task by id",
+          "behaviors": [
+            "a saved task can be read back with get",
+            "saving an existing id replaces it"
+          ]
+        },
+        {
+          "name": "get",
+          "signature": "(id: TaskId) => Promise<Task | null>",
+          "doc": "Read a task by id",
+          "behaviors": [
+            "returns null for an unknown id"
+          ]
+        },
+        {
+          "name": "list",
+          "signature": "() => Promise<Task[]>",
+          "doc": "All tasks in insertion order",
+          "behaviors": [
+            "returns tasks in insertion order"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "todo-list",
+      "layer": "feature",
+      "status": "approved",
+      "responsibility": "Add, complete and list tasks.",
+      "dependsOn": [
+        "events",
+        "clock",
+        "task-store",
+        "task"
+      ],
+      "types": [
+        {
+          "name": "AddTaskInput",
+          "definition": "{ title: string }"
+        },
+        {
+          "name": "ListFilter",
+          "definition": "{ status?: TaskStatus }"
+        }
+      ],
+      "errors": [
+        {
+          "name": "TaskNotFoundError"
+        }
+      ],
+      "events": [
+        {
+          "name": "task.added",
+          "payload": "{ task: Task }"
+        },
+        {
+          "name": "task.completed",
+          "payload": "{ task: Task }"
+        }
+      ],
+      "api": [
+        {
+          "name": "add",
+          "signature": "(input: AddTaskInput) => Promise<Task>",
+          "doc": "Create and store a new open task",
+          "behaviors": [
+            "returns the stored task with a fresh id",
+            "emits task.added"
+          ],
+          "throws": [
+            "InvalidTitleError"
+          ]
+        },
+        {
+          "name": "getById",
+          "signature": "(id: TaskId) => Promise<Task | null>",
+          "doc": "Return the task or null",
+          "behaviors": [
+            "returns null for an unknown id"
+          ]
+        },
+        {
+          "name": "complete",
+          "signature": "(id: TaskId) => Promise<Task>",
+          "doc": "Mark a task done",
+          "behaviors": [
+            "sets status done",
+            "emits task.completed",
+            "throws TaskNotFoundError for an unknown id"
+          ],
+          "throws": [
+            "TaskNotFoundError",
+            "TaskAlreadyDoneError"
+          ]
+        },
+        {
+          "name": "list",
+          "signature": "(filter?: ListFilter) => Promise<Task[]>",
+          "doc": "List tasks, oldest first",
+          "behaviors": [
+            "returns all tasks without a filter",
+            "filters by status"
+          ]
+        }
+      ],
+      "invariants": [
+        "task ids are unique within the list"
+      ],
+      "uses": {
+        "events": [
+          "emit"
+        ]
+      }
+    },
+    {
+      "id": "task-store-memory",
+      "layer": "app",
+      "status": "approved",
+      "implements": "task-store",
+      "responsibility": "In-memory task-store for tests, demos and local development.",
+      "dependsOn": [
+        "task-store",
+        "task"
+      ]
+    },
+    {
+      "id": "app",
+      "layer": "app",
+      "kind": "composition",
+      "status": "approved",
+      "responsibility": "Wire the to-do application with in-memory storage.",
+      "dependsOn": [
+        "events",
+        "clock",
+        "task-store-memory",
+        "todo-list"
+      ],
+      "bindings": {
+        "task-store": "task-store-memory"
+      }
+    }
+  ],
+  "flows": [
+    {
+      "id": "add-and-complete",
+      "title": "User adds a task and completes it",
+      "steps": [
+        "add a task titled \"Buy milk\"",
+        "complete it",
+        "listing tasks with status done shows it, with its completion time set"
+      ],
+      "modules": [
+        "todo-list",
+        "task-store-memory",
+        "app"
+      ]
+    }
+  ]
+}

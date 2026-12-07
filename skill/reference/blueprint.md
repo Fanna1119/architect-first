@@ -16,7 +16,10 @@
     "aliases": { "@/": "src/" },         // optional, for boundary checks
     "commands": { "typecheck": "bunx tsc --noEmit", "test": "bun test", "lint": "..." },
     "maxApiFunctions": 8,                // warn above this many functions per module (default 8)
-    "flowTests": "tests/flows.test.ts"   // optional; default per adapter (rust: tests/flows.rs)
+    "flowTests": "tests/flows.test.ts",  // optional; default per adapter (rust: tests/flows.rs)
+    "entryPoints": ["features/*/server/index.ts"]  // optional; srcRoot-relative globs of app-edge files that belong to
+                                         // no module (framework entry files, even inside a module folder): not
+                                         // boundary-checked, not counted, not orphans
   },
   "modules": [{
     "id": "todo-list",                   // kebab-case; dir = srcRoot/id unless "path" set
@@ -91,6 +94,7 @@ The names above (todo-list, task, …) are illustrative only. Use your project's
 ## Generated names
 TypeScript: for `id: "task-store"` the generator produces `TaskStoreApi`, `TaskStoreDeps`, `TaskStoreEvents` and `createTaskStore`, and the dep key is `taskStore`.
 Service and port dependencies are injected through `<X>Deps`. Library dependencies are imported from their `index`.
+Nested modules (a module `path` inside another module's folder) own their own files; the outer module never counts or checks them.
 Generated test doubles: `fake<X>(overrides)` for services and ports, and `fake<X>Deps(overrides)` for services. A composition root `app` generates `AppContainer` and `composeApp(overrides)`.
 
 ## Rust syntax (`"language": "rust"`)

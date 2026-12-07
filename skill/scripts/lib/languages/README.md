@@ -7,6 +7,7 @@ Everything that depends on syntax or file layout goes through a **language adapt
 | Adapter | File | Notes |
 |---|---|---|
 | `typescript` | [`typescript.ts`](./typescript.ts) | Types + interfaces; completeness enforced by `tsc` |
+| `typescript-feature` | [`typescript-feature.ts`](./typescript-feature.ts) | Derived from `typescript` for feature-app layouts: `service.ts` impl, `__tests__/service.test.ts`, `index.ts` left to the framework (declare framework entry files in `config.entryPoints`) |
 | `rust` | [`rust.ts`](./rust.ts) | Structs, enums and `Send + Sync` traits; `Arc<dyn Trait>` injection; non-path imports (`resolveImport`), a generated crate root (`projectFiles`); completeness enforced by `cargo check` |
 
 Shared helpers (signature parsing, test generation, import scanning) live in [`es-common.ts`](./es-common.ts).

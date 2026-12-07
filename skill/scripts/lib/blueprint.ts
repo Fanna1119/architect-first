@@ -124,6 +124,8 @@ export type Config = {
   maxApiFunctions?: number;
   /** Project-relative file for the end-to-end flow tests (default: the adapter's, e.g. tests/flows.rs) */
   flowTests?: string;
+  /** srcRoot-relative globs of app-edge files that belong to no module (merged with the adapter's entryPoints) */
+  entryPoints?: string[];
 };
 
 export type Blueprint = {

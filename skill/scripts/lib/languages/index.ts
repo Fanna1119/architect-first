@@ -10,8 +10,9 @@ import type { Blueprint } from "../blueprint";
 import type { LanguageAdapter } from "./types";
 import { rust } from "./rust";
 import { typescript } from "./typescript";
+import { typescriptFeature } from "./typescript-feature";
 
-export const ADAPTERS: readonly LanguageAdapter[] = [typescript, rust];
+export const ADAPTERS: readonly LanguageAdapter[] = [typescript, rust, typescriptFeature];
 
 export const findAdapter = (id: string | undefined) => ADAPTERS.find((a) => a.id === id);
 
