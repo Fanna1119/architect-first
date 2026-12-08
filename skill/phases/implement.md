@@ -27,6 +27,7 @@ Run `$AF context <id>`. Its output is the whole brief: responsibility, types, AP
    - Private helpers may go in new files inside the module directory.
 3. Run `bun test <module dir>` (or the configured runner scoped to the module) until it's green, then run `$AF verify --run`.
 4. Check that `$AF status` shows the module as `complete` (0 stubs, 0 todos), and show the user `$AF progress` in a code block.
+   When the user wants a review before moving on, run the review phase (`phases/review.md`) on the module's changes.
 5. **Invariants match the code.** If the implementation uses a different or stricter value than an invariant states (the invariant says "at most 3 in flight", the code allows 2), don't leave the gap: either follow the invariant, or update the invariant through a decision (`af reopen` + `decisions.md`). Tests assert the invariant's number exactly, not a looser bound.
 
 ## Flows: the iteration's acceptance tests

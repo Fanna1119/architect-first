@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { type Blueprint, type Module, STUB_MARKER, apiOf, kindOf, modulePath, normPkg, pascal, testGroups } from "./blueprint";
 import { adapterFor } from "./languages";
 import { moduleFiles } from "./project";
+import { counts, loadReview } from "./review";
 
 /** Source files of the project's language under `dir` (absolute paths) */
 export async function listFiles(root: string, bp: Blueprint, dir: string): Promise<string[]> {
@@ -17,17 +18,17 @@ export async function listFiles(root: string, bp: Blueprint, dir: string): Promi
 }
 
 /** Glob matchers for entry points (adapter + config.entryPoints): files that belong to no module */
-function entryPointMatchers(bp: Blueprint): Bun.Glob[] {
+export function entryPointMatchers(bp: Blueprint): Bun.Glob[] {
   return [...(adapterFor(bp).entryPoints ?? []), ...(bp.config.entryPoints ?? [])].map((g) => new Bun.Glob(g));
 }
 
-function isEntryPoint(root: string, bp: Blueprint, abs: string, matchers = entryPointMatchers(bp)): boolean {
+export function isEntryPoint(root: string, bp: Blueprint, abs: string, matchers = entryPointMatchers(bp)): boolean {
   const inSrc = relative(resolve(root, bp.config.srcRoot), abs).split(sep).join("/");
   return matchers.some((g) => g.match(inSrc));
 }
 
 /** Resolves a file to the module owning it: the deepest module directory containing it */
-function ownerResolver(root: string, bp: Blueprint) {
+export function ownerResolver(root: string, bp: Blueprint) {
   const dirs = bp.modules
     .map((m) => ({ m, abs: resolve(root, modulePath(bp, m)) }))
     .sort((a, b) => b.abs.length - a.abs.length);
@@ -179,7 +180,7 @@ export async function flowStats(root: string, bp: Blueprint): Promise<FlowStats 
 }
 
 export type Stage = { label: string; done: number; total: number; unit: string; weight: number };
-export type Progress = { percent: number; stages: Stage[]; complete: number; modules: number };
+export type Progress = { percent: number; stages: Stage[]; complete: number; modules: number; openFindings: number; openSevere: number };
 
 /** How far the blueprint has made it into working code, counted from approvals, files, stubs and test todos */
 export async function projectProgress(root: string, bp: Blueprint): Promise<Progress> {
@@ -198,6 +199,7 @@ export async function projectProgress(root: string, bp: Blueprint): Promise<Prog
     if (s.scaffolded && existsSync(join(root, moduleFiles(bp, m).test))) testDone += tests - Math.min(s.todos, tests);
   }
   const fl = await flowStats(root, bp);
+  const review = counts(await loadReview(root));
   const modules = bp.modules.length;
   const stages: Stage[] = [
     { label: "contracts approved", done: approved, total: modules, unit: "modules", weight: 15 },
@@ -205,11 +207,13 @@ export async function projectProgress(root: string, bp: Blueprint): Promise<Prog
     { label: "functions implemented", done: fnDone, total: fnTotal, unit: "functions", weight: 40 },
     { label: "tests written", done: testDone, total: testTotal, unit: "tests", weight: 25 },
     { label: "integration (flows)", done: fl ? Math.max(0, fl.written - fl.todos) : 0, total: fl?.flows ?? 0, unit: "flows", weight: 10 },
+    // review findings count once recorded: open ones (unverified or confirmed) hold progress back
+    { label: "review findings closed", done: review.total - review.open, total: review.total, unit: "findings", weight: 10 },
   ].filter((s) => s.total > 0);
   const weight = stages.reduce((n, s) => n + s.weight, 0);
   const sum = stages.reduce((n, s) => n + (s.weight * s.done) / s.total, 0);
   // rounded down, so 100% only ever means nothing is left
-  return { percent: weight ? Math.floor((100 * sum) / weight + 1e-9) : 0, stages, complete, modules };
+  return { percent: weight ? Math.floor((100 * sum) / weight + 1e-9) : 0, stages, complete, modules, openFindings: review.open, openSevere: review.openSevere };
 }
 
 export const bar = (done: number, total: number, width = 20) => {

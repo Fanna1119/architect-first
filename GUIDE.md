@@ -122,6 +122,17 @@ These steps are the same for both languages. Each one ends with you approving so
     4. **You:** approve the plan.
     5. Then it migrates one module at a time. Every step keeps the tests green, so behavior never changes.
 
+11. **Want a review of your changes?**
+    ```
+    /architect-first review              # uncommitted changes
+    /architect-first review --base main  # a whole branch / pull request
+    ```
+    1. The script finds what changed and runs quick checks: secrets, debug output, hidden dependencies, duplicated code, broken module boundaries, hand-edited generated files.
+    2. Claude reviews the change for correctness, security, performance, architecture, tests and maintainability.
+    3. **Every finding is double-checked before you see it.** False positives are dropped and counted.
+    4. You get a short report (`.architect/REVIEW.md`). Nothing is fixed until you say so.
+    5. Open findings show up in `status` and `progress`. `verify` fails while a serious one is open.
+
 ---
 
 ## Part 4: Running the script yourself (optional)
@@ -140,6 +151,7 @@ $AF libs search "http client"            # registry search + GitHub as a second 
 $AF libs check apple/swift-nio --registry git   # a repository as the package (Swift)
 $AF libs check serde anyhow --registry cargo    # Rust crates (also pypi, go, maven, nuget, rubygems)
 $AF scan                   # facts about an existing codebase (for a refactor)
+$AF review --base main     # start a code review of a branch; then: af review report
 $AF graph --mermaid        # dependency diagram
 $AF docs                   # writes .architect/ARCHITECTURE.md
 ```

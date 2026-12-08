@@ -50,6 +50,7 @@ In any project, inside Claude Code (after [installing](#installation) the skill)
 | `/architect-first implement <module>` | Implement one module against its frozen contract |
 | `/architect-first audit` | Look for architectural drift and workarounds |
 | `/architect-first status` | Summarize progress and what's ready next |
+| `/architect-first review [--base main]` | Independent review of a change: static checks plus a pass per lens (correctness, security, performance, architecture, tests, maintainability), every finding verified before it's reported (see [Code review](#code-review)) |
 | `/architect-first refactor` | Bring an existing codebase into this structure (see [Refactoring an existing codebase](#refactoring-an-existing-codebase)) |
 
 You can also just say "let's architect this first" and the skill triggers on its own.
@@ -123,6 +124,75 @@ Claude stops and waits for you at these points:
 3. **After design**: you approve the module map (`af graph` output plus one line per module). For a small iteration (at most 2 new modules, only additive changes) this is combined with the specify gate.
 4. **After specify**: you review `.architect/ARCHITECTURE.md`, and on your approval Claude runs `af approve`. **This freezes the contracts.**
 5. **During implement**: if a contract turns out to be wrong, Claude stops and writes a *contract change request* instead of working around it. Nothing changes until you approve it.
+
+### Code review
+
+`/architect-first review` reviews a change set: uncommitted work, `--staged`, or a branch with `--base main`. It works on any git repository; with a blueprint it also reviews against the architecture.
+
+1. **Context and static checks (script).** `af review` finds the changed lines with git and lists:
+   - the module that owns each file, the affected modules with their dependencies and dependents
+   - the importers of changed files (the call sites a change can break)
+   - decisions that mention those modules, and your rules from `.architect/review-rules.md`
+
+   It runs static checks on the changed lines and records what they find:
+   - possible secrets
+   - debug output and new TODOs
+   - hidden dependencies
+   - duplicated blocks
+   - hand-edited generated files
+   - boundary violations
+   - contracts changed without a reopen
+   - code that changed while its tests didn't
+2. **A pass per lens (model).** Correctness, security, performance, architecture, tests, maintainability. A large change gets one subagent per lens. The architecture lens asks:
+   - Does this violate a decision?
+   - Does it add an undeclared dependency?
+   - Does it cross a boundary?
+   - Does it duplicate another module?
+   - Does it contradict a contract?
+3. **Verification.** Each finding is challenged before it is reported:
+   - Can it happen?
+   - Is it handled elsewhere?
+   - Did this change introduce it?
+   - Can a failing test show it?
+
+   The verdict and how it was checked are recorded; rejected findings are counted as false positives, not shown as problems.
+4. **Report.** `af review report` lists the confirmed findings by severity with evidence and a fix, and writes `.architect/REVIEW.md`. Fixes happen only when you ask. Static-check findings close themselves when the problem is gone.
+
+Findings feed the rest of the tooling:
+- `af status` shows the open and closed counts.
+- `af progress` gets a "review findings closed" bar.
+- `af verify` fails while a confirmed critical or high finding is open.
+
+```
+$ af review
+Review round 1 · uncommitted changes (vs HEAD) · 3 file(s), +11 −0
+
+Changed files:
+  M src/task/contract.ts    +1 −0       [task] GENERATED (never edit by hand)  lines 57
+  A src/todo-list/extra.ts  +2 −0       [todo-list] source
+  M src/todo-list/impl.ts   +8 −0       [todo-list] impl  lines 23-30
+
+Modules affected (review against their contracts: `af context <id>`):
+  task (domain, library, approved)  depends on: —  used by: task-store, todo-list, task-store-memory
+  todo-list (feature, service, approved)  depends on: events, clock, task-store, task  used by: app
+
+Importers of changed files (call sites a change can break):
+  src/task/contract.ts ← src/task-store/contract.ts, src/task/impl.ts, src/task/index.ts, src/todo-list/contract.ts
+  src/todo-list/impl.ts ← src/todo-list/index.ts
+
+Project review rules: none (.architect/review-rules.md)
+
+Static checks: 7 new finding(s)
+  R-001 [low/maintainability] src/todo-list/impl.ts:25: debug output left in
+  R-002 [medium/architecture] src/todo-list/impl.ts:26: hidden dependency: inject a clock
+  R-003 [low/maintainability] src/todo-list/impl.ts:27: unresolved TODO added
+  R-004 [critical/security] src/todo-list/impl.ts:28: possible hard-coded secret  (unverified)
+  R-005 [high/architecture] src/task/contract.ts: generated file edited by hand (it is rendered from the blueprint)
+  R-006 [high/architecture] src/todo-list/extra.ts: [todo-list] reaches into [clock] internals ("impl"); import from its index or contract
+  R-007 [medium/tests] src/todo-list/extra.ts: [todo-list] code changed but none of its tests did  (unverified)
+
+Next: review the diff through each lens, record findings with `af review add`, verify each one, then `af review report`.
+```
 
 ---
 
@@ -402,7 +472,7 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add` | Edit the blueprint from the command line. Each edit is validated before it is saved, approved modules are refused (reopen first), and the JSON formatting stays stable. See `af help` for the options |
 | `scaffold [id…] [--dry-run] [--include-drafts]` | Generate or refresh contracts; create stubs, index and tests if missing |
 | `status` | Per-module state, read from the code: `designed → scaffolded → in-progress → implemented → complete`, plus remaining end-to-end flow todos |
-| `progress` | Progress bars and an overall percentage: contracts approved (15), skeleton generated (10), functions implemented (40), tests written (25), end-to-end flows (10). Rounded down; empty stages are left out. `--line` prints one line for a status line. `status` includes the bars. |
+| `progress` | Progress bars and an overall percentage: contracts approved (15), skeleton generated (10), functions implemented (40), tests written (25), end-to-end flows (10), review findings closed (10, once a review has findings). Rounded down; empty stages are left out. `--line` prints one line for a status line. `status` includes the bars. |
 | `next` | Modules whose dependencies are done, i.e. what to implement next (these can run in parallel) |
 | `context <id>` | The implementation brief for one module: its contract, the dependency signatures inlined, its files and the rules |
 | `verify [--run]` | Blueprint validity + contract drift + import boundaries (+ typecheck/test commands) |
@@ -410,6 +480,11 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `libs check <pkg…>` | Evidence per package from deps.dev (npm, Cargo, PyPI, Go, Maven, NuGet, RubyGems; `--registry git` for a repository such as a Swift package): ✓/!/✗, version, stars, last release, OpenSSF score, license, reasons |
 | `libs add <pkg> --purpose "…" [--modules a,b]` | Record an approved library with its evidence and allow modules to import it (refuses ✗ without `--force`) |
 | `libs audit [--update]` | Re-check every declared library; `--update` refreshes the stored evidence |
+| `review [--base ref] [--staged]` | Start a review round: changed files and lines, owning modules, dependents, importers, related decisions, project rules, plus static checks recorded as findings. Works without a blueprint |
+| `review add <lens> <severity> <file[:line]> "<title>" [--evidence …] [--fix …]` | Record a finding (starts unverified) |
+| `review verify <id…> --confirm\|--reject --reason "…"` | Record how a finding was checked; rejected = false positive |
+| `review resolve <id…> [--wontfix --reason "…"]` | Fixed, or deliberately not fixed |
+| `review report` | The consolidated report (open findings by severity with evidence and fix); also written to `.architect/REVIEW.md` |
 | `scan [--src dir] [--depth n] [--language id]` | Facts about an existing codebase for a refactor, no blueprint needed: top-level parts and their imports, cycles, unused and rarely used packages, duplicated blocks, large files, hidden dependencies, generic-looking code |
 | `graph [--mermaid]` | Dependency order, or a Mermaid diagram |
 | `docs` | Generate `.architect/ARCHITECTURE.md` |
@@ -427,6 +502,7 @@ How the overall percentage is built:
 | functions implemented | API functions without a `NOT_IMPLEMENTED` stub | 40 |
 | tests written | behaviors, subscriptions and invariants whose test is no longer a todo | 25 |
 | integration (flows) | end-to-end flow tests that are written | 10 |
+| review findings closed | review findings that are resolved, won't-fix or rejected (open = unverified or confirmed) | 10 |
 
 A stage with nothing to count (say, a project without flows) is left out and the other weights scale up. The percentage is rounded down, so 100% means nothing is left to fill in. It measures how much is filled in, not whether it works: `af verify --run` is what tells you the code compiles and the tests pass. `task-store` and `app` count as complete right away because a port and a composition root have nothing to implement.
 
@@ -444,6 +520,7 @@ A stage with nothing to count (say, a project without flows) is left out and the
 | Subscriptions | an implemented module whose code never mentions an event it subscribes to (warning) |
 | Orphans | files under `srcRoot` that belong to no module (reported as a warning; Rust `main.rs`, `lib.rs`, `bin/*` are exempt) |
 | Progress | stubs, test todos and end-to-end flow todos remaining |
+| Review | confirmed critical/high review findings still open (fails verify); unverified or medium/low open findings (warning) |
 | Commands | typecheck/test failures (only the last 40 lines are shown, to save tokens) |
 
 ---
@@ -598,7 +675,7 @@ The full guide, covering the interface, the rules every adapter must follow and 
 ```
 skill/                      the skill (symlinked into ~/.claude/skills/)
   SKILL.md                  rules + phase router
-  phases/                   discover, research, design, specify, scaffold, verify, implement, audit, refactor, new-language
+  phases/                   discover, research, design, specify, scaffold, verify, implement, audit, review, refactor, new-language
   reference/blueprint.md    compact field reference Claude reads during design/specify
   scripts/af.ts             CLI entry
   scripts/lib/
@@ -607,6 +684,7 @@ skill/                      the skill (symlinked into ~/.claude/skills/)
     inspect.ts              status, contract drift, import boundaries
     libs.ts                 library research: deps.dev evidence, npm/crates + GitHub search, policy verdicts
     scan.ts                 af scan: facts about an existing codebase for a refactor
+    review.ts               af review: change detection, review context, static checks, findings store
     languages/              language adapters + registry + guide (README.md)
   templates/                empty blueprint, requirements/decisions templates, worked example
 test/

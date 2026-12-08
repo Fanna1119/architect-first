@@ -18,4 +18,4 @@ Run `$AF verify --run`. It checks:
 
 A clean verify means the skeleton or implementation is consistent with the architecture. Run it at the end of every phase from scaffold onward, and after every module is implemented.
 
-**Iteration done** = `af verify --run` is green, `af status` shows every module in scope complete, **and** the flows line shows 0 todos: every flow of the iteration has a real end-to-end test, kept in the repository.
+**Iteration done** = `af verify --run` is green, `af status` shows every module in scope complete, **and** the flows line shows 0 todos: every flow of the iteration has a real end-to-end test, kept in the repository. If the iteration was reviewed (`af review`), no confirmed critical or high finding may be open; `af verify` fails on those.

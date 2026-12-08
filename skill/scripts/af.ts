@@ -30,6 +30,24 @@ import { ADAPTER_TODO, isAdapterId, registerAdapter, renderAdapterSkeleton } fro
 import { bar, boundaryCheck, flowStats, projectProgress, generatedDrift, moduleStats, projectFileStates, sideEffectCheck, subscriptionCheck } from "./lib/inspect";
 import { moduleFiles, validate } from "./lib/project";
 import { formatScan, scanProject } from "./lib/scan";
+import {
+  LENSES,
+  OPEN,
+  SEVERITIES,
+  type Finding,
+  type Lens,
+  type Severity,
+  counts,
+  detectChanges,
+  findingLine,
+  formatBrief,
+  formatReport,
+  loadReview,
+  nextId,
+  recordRound,
+  reviewContext,
+  saveReview,
+} from "./lib/review";
 import { GITHUB_LANGUAGES, REGISTRIES, SEARCHABLE, formatRow, githubSearch, judge, packageInfo, searchPackages, toRegistry } from "./lib/libs";
 import { normPkg } from "./lib/blueprint";
 
@@ -79,6 +97,18 @@ const HELP = `architect-first (af)
                               facts about an existing codebase for a refactor (no blueprint needed):
                               parts and their imports, cycles, unused/rarely used packages,
                               duplicated blocks, large files, hidden dependencies, generic code
+  review [--base <ref>] [--staged]
+                              start a review round of the changes (default: uncommitted; --base main:
+                              everything since main): changed lines, owning modules, dependents,
+                              importers, decisions, project rules + static checks recorded as findings
+  review add <lens> <severity> <file[:line]> "<title>" [--evidence "…"] [--fix "…"]
+                              record a finding (lens: ${["correctness", "security", "performance", "architecture", "tests", "maintainability"].join("|")};
+                              severity: critical|high|medium|low); starts unverified
+  review verify <id…> --confirm|--reject --reason "…"
+                              record the verification verdict (rejected = false positive)
+  review resolve <id…> [--wontfix --reason "…"]
+                              fixed (or deliberately not fixed, with a reason)
+  review report               consolidated report; also written to .architect/REVIEW.md
   graph [--mermaid]           dependency order (or mermaid diagram)
   docs                        write .architect/ARCHITECTURE.md (generated view)
 
@@ -110,6 +140,9 @@ const reasonOpt = option("--reason");
 const extOpt = option("--ext");
 const detectOpt = option("--detect");
 const srcOpt = option("--src");
+const baseOpt = option("--base");
+const evidenceOpt = option("--evidence");
+const fixOpt = option("--fix");
 const depthOpt = option("--depth");
 const [cmd, ...args] = argv;
 const out = (s = "") => console.log(s);
@@ -295,7 +328,8 @@ async function printProgress(root: string, bp: Blueprint) {
   out(`${"overall".padEnd(25)}${bar(p.percent, 100)} ${String(p.percent).padStart(3)}%   ${p.complete}/${p.modules} modules complete`);
   for (const s of p.stages)
     out(`  ${s.label.padEnd(23)}${bar(s.done, s.total)} ${String(Math.floor((100 * s.done) / s.total)).padStart(3)}%   ${s.done}/${s.total} ${s.unit}`);
-  out("Counted from stubs and test todos; `af verify --run` shows whether it passes.");
+  if (p.openFindings) out(`Open review findings: ${p.openFindings}${p.openSevere ? ` (${p.openSevere} confirmed critical/high)` : ""}; see \`af review report\`.`);
+  out("Counted from stubs, test todos and review findings; `af verify --run` shows whether it passes.");
 }
 
 const commands: Record<string, () => Promise<void>> = {
@@ -342,6 +376,96 @@ const commands: Record<string, () => Promise<void>> = {
     const src = srcOpt ?? bp?.config.srcRoot ?? lang.defaults.srcRoot ?? "src";
     if (!existsSync(join(root, src))) return fail(`No ${src}/ directory in ${root}. Pass --src <dir>.`);
     out(formatScan(await scanProject(root, lang, src, { depth: Number(depthOpt ?? 1) || 1 })));
+  },
+
+  async review() {
+    const root = rootOpt ?? findRoot() ?? process.cwd();
+    const bp = existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    const sub = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
+    const ids = args.slice(1).filter((a) => !a.startsWith("--"));
+    const state = await loadReview(root);
+    const pick = (needState = true) => {
+      if (!state) return { error: "No review yet. Run `af review` first." };
+      const found = ids.map((id) => state.findings.find((f) => f.id.toLowerCase() === id.toLowerCase()));
+      const missing = ids.filter((_, i) => !found[i]);
+      if (!ids.length || missing.length) return { error: missing.length ? `Unknown finding(s): ${missing.join(", ")}` : "Name at least one finding id (R-001…)" };
+      return { list: found as Finding[] };
+    };
+    const today = new Date().toISOString().slice(0, 10);
+
+    if (!sub) {
+      let lang = languageOpt ? findAdapter(languageOpt) : bp ? adapterFor(bp) : undefined;
+      if (!lang && !languageOpt) {
+        const found = detectAdapters(root);
+        if (found.length === 1) lang = found[0];
+      }
+      const changes = await detectChanges(root, { base: baseOpt, staged: args.includes("--staged") });
+      if ("error" in changes) return fail(changes.error);
+      const ctx = await reviewContext(root, changes, lang ?? null, bp);
+      const { state: next, added, autoResolved } = recordRound(state, ctx);
+      if (changes.files.length || state) await saveReview(root, next);
+      out(formatBrief(ctx, next, added, autoResolved));
+      if (!lang) out("\n(no language adapter detected: import, duplicate and architecture checks skipped; pass --language <id>)");
+      return;
+    }
+    if (sub === "add") {
+      const [, lens, severity, where, ...titleParts] = args.filter((a) => !a.startsWith("--"));
+      const title = titleParts.join(" ").trim();
+      if (!lens || !severity || !where || !title)
+        return fail('Usage: af review add <lens> <severity> <file[:line]> "<title>" [--evidence "…"] [--fix "…"]');
+      if (!(LENSES as readonly string[]).includes(lens)) return fail(`Unknown lens "${lens}". Use one of: ${LENSES.join(", ")}`);
+      if (!(SEVERITIES as readonly string[]).includes(severity)) return fail(`Unknown severity "${severity}". Use one of: ${SEVERITIES.join(", ")}`);
+      const [, file, line] = /^(.*?)(?::(\d+))?$/.exec(where)!;
+      const s = state ?? { round: 1, scope: null, findings: [] };
+      const dup = s.findings.find((f) => OPEN.includes(f.status) && f.file === file && f.line === (line ? Number(line) : undefined) && f.title === title);
+      if (dup) return fail(`Already recorded as ${dup.id}`);
+      const f: Finding = {
+        id: nextId(s),
+        lens: lens as Lens,
+        severity: severity as Severity,
+        file: file!,
+        ...(line ? { line: Number(line) } : {}),
+        title,
+        ...(evidenceOpt ? { evidence: evidenceOpt } : {}),
+        ...(fixOpt ? { fix: fixOpt } : {}),
+        source: "review",
+        status: "unverified",
+        round: s.round || 1,
+        created: today,
+      };
+      s.findings.push(f);
+      await saveReview(root, s);
+      return out(`Recorded ${findingLine(f)}`);
+    }
+    if (sub === "verify") {
+      const confirm = args.includes("--confirm");
+      if (confirm === args.includes("--reject")) return fail('Usage: af review verify <id…> --confirm|--reject --reason "…"');
+      if (!reasonOpt?.trim()) return fail('A verdict needs a reason: --reason "how it was checked"');
+      const r = pick();
+      if ("error" in r) return fail(r.error!);
+      for (const f of r.list) Object.assign(f, { status: confirm ? "confirmed" : "rejected", reason: reasonOpt.trim(), updated: today });
+      await saveReview(root, state!);
+      return out(`${confirm ? "Confirmed" : "Rejected"}: ${r.list.map((f) => f.id).join(", ")}`);
+    }
+    if (sub === "resolve") {
+      const wontfix = args.includes("--wontfix");
+      if (wontfix && !reasonOpt?.trim()) return fail('Not fixing needs a reason: --wontfix --reason "…"');
+      const r = pick();
+      if ("error" in r) return fail(r.error!);
+      for (const f of r.list) Object.assign(f, { status: wontfix ? "wontfix" : "resolved", ...(reasonOpt?.trim() ? { reason: reasonOpt.trim() } : {}), updated: today });
+      await saveReview(root, state!);
+      return out(`${wontfix ? "Won't fix" : "Resolved"}: ${r.list.map((f) => f.id).join(", ")}`);
+    }
+    if (sub === "report") {
+      if (!state) return fail("No review yet. Run `af review` first.");
+      const text = formatReport(state);
+      await Bun.write(join(root, ARCH_DIR, "REVIEW.md"), text);
+      out(text.trimEnd());
+      const c = counts(state);
+      if (c.openSevere) exitCode = 1;
+      return;
+    }
+    fail(`Unknown: af review ${sub}. Use add | verify | resolve | report (or no subcommand to start a round).`);
   },
 
   async languages() {
@@ -556,6 +680,14 @@ const commands: Record<string, () => Promise<void>> = {
         `\nflows: ${fl.flows} in ${fl.path}, ${fl.todos} todo(s)` +
           (!fl.exists ? " (file missing: run scaffold)" : fl.written < fl.flows ? ` (${fl.flows - fl.written} without a test: run scaffold)` : ""),
       );
+    const rv = await loadReview(root);
+    if (rv) {
+      const c = counts(rv);
+      out(
+        `${fl ? "" : "\n"}review: round ${rv.round}${rv.scope ? ` (${rv.scope.at.slice(0, 10)})` : ""}, ${c.open} open (${c.confirmed} confirmed, ${c.unverified} unverified), ` +
+          `${c.resolved} resolved, ${c.wontfix} won't fix, ${c.rejected} rejected as false positives`,
+      );
+    }
     out();
     await printProgress(root, bp);
   },
@@ -569,7 +701,7 @@ const commands: Record<string, () => Promise<void>> = {
     const root = rootOpt ?? findRoot();
     if (!root || !existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE))) return;
     const p = await projectProgress(root, await loadBlueprint(root));
-    out(`architect-first ${bar(p.percent, 100, 10)} ${p.percent}% · ${p.complete}/${p.modules} modules`);
+    out(`architect-first ${bar(p.percent, 100, 10)} ${p.percent}% · ${p.complete}/${p.modules} modules${p.openFindings ? ` · ${p.openFindings} open finding(s)` : ""}`);
   },
 
   async next() {
@@ -756,6 +888,18 @@ const commands: Record<string, () => Promise<void>> = {
     out(`  ${stubs} stub(s), ${todos + flowTodos} test todo(s) remaining${fl ? ` (${fl.todos} in end-to-end flows)` : ""}`);
     if (fl && !fl.exists) out(`  ! ${fl.path} missing: run scaffold to generate the end-to-end flow tests`);
     else if (fl && fl.written < fl.flows) out(`  ! ${fl.flows - fl.written} flow(s) without an end-to-end test: run scaffold`);
+
+    const rv = await loadReview(root);
+    if (rv) {
+      out("Review:");
+      const severe = rv.findings.filter((f) => f.status === "confirmed" && (f.severity === "critical" || f.severity === "high"));
+      for (const f of severe) out(`  ✗ ${findingLine(f)}`);
+      const c = counts(rv);
+      if (severe.length) failed = true;
+      if (c.unverified) out(`  ! ${c.unverified} unverified finding(s): verify them (\`af review verify\`)`);
+      if (c.confirmed > severe.length) out(`  ! ${c.confirmed - severe.length} confirmed medium/low finding(s) open`);
+      if (!c.open) out(`  ✓ no open findings (round ${rv.round})`);
+    }
 
     if (run) {
       for (const [name, command] of Object.entries(bp.config.commands ?? {})) {
