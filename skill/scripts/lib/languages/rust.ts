@@ -477,6 +477,23 @@ function testFns(cases: string[]): string {
 
 const testModName = (fn: ApiFn) => `${fn.name}_contract`;
 
+/** Cases whose generated test in the function's (or the invariants') test module is still #[ignore = "todo"] */
+function pendingCases(text: string, _m: Module, fn: ApiFn | null, cases: string[]): string[] {
+  const start = new RegExp(`\\bmod\\s+${fn ? testModName(fn) : "invariants"}\\s*\\{`).exec(text);
+  if (!start) return [];
+  const rest = text.slice(start.index);
+  const end = rest.search(/\n\}\s*(\n|$)/);
+  const block = end >= 0 ? rest.slice(0, end) : rest;
+  const seen = new Map<string, number>();
+  return cases.filter((c) => {
+    let name = slug(c).slice(0, 60).replace(/_+$/, "");
+    const n = seen.get(name) ?? 0;
+    seen.set(name, n + 1);
+    if (n) name += `_${n + 1}`;
+    return new RegExp(`#\\[ignore\\s*=\\s*"todo"\\]\\s*fn\\s+${name}\\s*\\(`).test(block);
+  });
+}
+
 function renderTestBlock(_bp: Blueprint, m: Module, fn: ApiFn): string {
   const cases = fn.behaviors?.length ? fn.behaviors : [fn.doc?.trim() || "behaves as specified in the contract"];
   return `/// ${m.id}.${fn.name}\nmod ${testModName(fn)} {\n    use super::*;\n\n${testFns(cases)}}\n`;
@@ -729,6 +746,7 @@ export const rust: LanguageAdapter = {
   renderTesting,
   renderTestBlock,
   hasTestBlock: (text, _m, fn) => new RegExp(`\\bmod\\s+${testModName(fn)}\\b`).test(text),
+  pendingCases,
   missingImplMembers,
   countTodos: (text) => (text.match(/#\[ignore\s*=\s*"todo"\]/g) ?? []).length,
   extractImports,

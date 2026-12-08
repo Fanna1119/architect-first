@@ -133,6 +133,16 @@ These steps are the same for both languages. Each one ends with you approving so
     4. You get a short report (`.architect/REVIEW.md`). Nothing is fixed until you say so.
     5. Open findings show up in `status` and `progress`. `verify` fails while a serious one is open.
 
+12. **Before you ship: what should a person test?**
+    ```
+    /architect-first qa-handoff
+    ```
+    1. The script lists what the tests should come from: your requirements and constraints, the flows, every behavior that still has no real test, open and fixed review findings, env variables, and the real systems behind each port.
+    2. Claude turns those into scenarios: steps, expected result, priority, type, and where each one comes from. No generic checklists.
+    3. Each scenario says whether an automated test already covers it. That claim is checked: a test that's still a todo doesn't count.
+    4. You get `.architect/QA.md`, a list to work through. **Claude doesn't test these and won't say they were tested.**
+    5. Tell Claude what passed and failed (`af qa result Q-001 --pass`). A failed critical or high scenario makes `verify` fail until it's fixed and you run it again.
+
 ---
 
 ## Part 4: Running the script yourself (optional)
@@ -152,6 +162,7 @@ $AF libs check apple/swift-nio --registry git   # a repository as the package (S
 $AF libs check serde anyhow --registry cargo    # Rust crates (also pypi, go, maven, nuget, rubygems)
 $AF scan                   # facts about an existing codebase (for a refactor)
 $AF review --base main     # start a code review of a branch; then: af review report
+$AF qa                     # QA handoff sources; then: af qa report (writes .architect/QA.md)
 $AF graph --mermaid        # dependency diagram
 $AF docs                   # writes .architect/ARCHITECTURE.md
 ```

@@ -3,7 +3,7 @@
 A Claude Code skill for **specification-first development**. You decide the architecture first, freeze the contracts, and generate a skeleton that compiles. Writing the implementation then becomes a small, mechanical step done one module at a time.
 
 ```
-requirements → architecture → contracts → compiling stubs → implement one module → verify
+requirements → architecture → contracts → compiling stubs → implement one module → verify → review → QA handoff
 ```
 
 You always know where the project stands. This is the example to-do app halfway through implementation, as `af status` shows it:
@@ -51,6 +51,7 @@ In any project, inside Claude Code (after [installing](#installation) the skill)
 | `/architect-first audit` | Look for architectural drift and workarounds |
 | `/architect-first status` | Summarize progress and what's ready next |
 | `/architect-first review [--base main]` | Independent review of a change: static checks plus a pass per lens (correctness, security, performance, architecture, tests, maintainability), every finding verified before it's reported (see [Code review](#code-review)) |
+| `/architect-first qa-handoff` | The scenarios a person still has to test by hand, each derived from a requirement, flow, contract or review finding and marked as covered by a test or not (see [QA Handoff](#qa-handoff)) |
 | `/architect-first refactor` | Bring an existing codebase into this structure (see [Refactoring an existing codebase](#refactoring-an-existing-codebase)) |
 
 You can also just say "let's architect this first" and the skill triggers on its own.
@@ -192,6 +193,75 @@ Static checks: 7 new finding(s)
   R-007 [medium/tests] src/todo-list/extra.ts: [todo-list] code changed but none of its tests did  (unverified)
 
 Next: review the diff through each lens, record findings with `af review add`, verify each one, then `af review report`.
+```
+
+### QA Handoff
+
+The last step is `/architect-first qa-handoff`: a practical list of what a person still has to test in the running software. Review asks whether the code is right, `af verify --run` asks whether the tools pass, and the QA handoff asks what a human should check before anyone trusts it.
+
+**It is a handoff, not a declaration of quality.** Claude writes scenarios; it never runs a manual scenario, never records a result you didn't report, and never calls something tested that only exists on paper.
+
+1. **Sources (script).** `af qa` lists what the scenarios have to be derived from:
+   - the requirements: scope, key flows, constraints such as browsers and platforms
+   - each flow and whether its end-to-end test is written, still a todo, or missing
+   - each module's behaviors and invariants, and which of them still have only a todo test
+   - review findings: open and won't-fix ones as known risks, resolved ones as regression checks
+   - the environment variables the code reads, the ports and what implements them, the libraries
+2. **Scenarios (model).** Each one has steps, an expected result, a priority (critical, high, medium, low), a type (functional, edge, security, ux, integration, environment) and at least one **source**: a flow, a module or function, a review finding, a decision or a requirement line. `af qa add` refuses a scenario without a source, so the list stays derived from the project instead of becoming a generic checklist.
+3. **Automation, checked.** A scenario is *automated* only when it cites a real test. `af qa add --automated <file[:test name]>` refuses the claim when that test is missing or still a todo. *Partial* means a test covers part of it (say, the logic with fakes) and a person still runs it. Everything else needs a human.
+4. **Handoff.** `af qa report` writes `.architect/QA.md`: what needs a human, grouped by type and sorted by priority, and what automated tests cover. Results are recorded with `af qa result <id> --pass|--fail` only when the person who ran the scenario reports them.
+
+Scenarios feed the rest of the tooling:
+- `af status` shows how many scenarios there are, and how many passed, failed or haven't been run.
+- `af progress` gets a "human QA passed" bar.
+- `af verify` fails while a failed critical or high scenario is open.
+
+```
+$ af qa report
+# QA handoff: todo-app
+
+Generated 2026-12-08. **These are scenarios to test, not results.** Nothing below has been tested by a person unless it shows a recorded result.
+
+4 scenario(s) need a human (0 passed, 0 failed, 4 untested) · 1 covered by automated tests · 24% overall per `af progress`; run `af verify --run` for the automated result
+
+## Needs a human
+
+### 1. Core functionality
+
+- [ ] **Q-001 · critical** Add a task and complete it
+  1. Open the app with an empty list
+  2. Add a task titled 'Buy milk'
+  3. Mark it done
+  4. Reload the page
+  - Expected: The task is shown as done with today's completion time, also after the reload
+  - Source: flow:add-and-complete, req:Tasks survive a page reload
+
+### 2. Edge cases
+
+- [ ] **Q-002 · high** A whitespace-only title is refused
+  1. Add a task titled '   ' (three spaces)
+  - Expected: The form shows that the title is empty; no task is added
+  - Source: task.newTask
+  - Automated in part: src/task/impl.test.ts
+
+- [ ] **Q-003 · medium** Completing a task twice
+  1. Complete a task
+  2. Open it in a second tab and complete it again
+  - Expected: The second attempt shows that the task is already done; the completion time doesn't change
+  - Source: todo-list.complete
+
+### 3. Environment-specific
+
+- [ ] **Q-004 · medium** The key flow in Safari
+  1. Run Q-001 in the current Safari
+  - Expected: Same result as in Chrome
+  - Source: req:Runs in current Chrome and Safari
+
+## Covered by automated tests
+
+Run by `af verify --run`; spot-check if you like.
+
+- Q-005 · medium · Titles are trimmed: src/task/impl.test.ts:trims the title
 ```
 
 ---
@@ -472,7 +542,7 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add` | Edit the blueprint from the command line. Each edit is validated before it is saved, approved modules are refused (reopen first), and the JSON formatting stays stable. See `af help` for the options |
 | `scaffold [id…] [--dry-run] [--include-drafts]` | Generate or refresh contracts; create stubs, index and tests if missing |
 | `status` | Per-module state, read from the code: `designed → scaffolded → in-progress → implemented → complete`, plus remaining end-to-end flow todos |
-| `progress` | Progress bars and an overall percentage: contracts approved (15), skeleton generated (10), functions implemented (40), tests written (25), end-to-end flows (10), review findings closed (10, once a review has findings). Rounded down; empty stages are left out. `--line` prints one line for a status line. `status` includes the bars. |
+| `progress` | Progress bars and an overall percentage: contracts approved (15), skeleton generated (10), functions implemented (40), tests written (25), end-to-end flows (10), review findings closed (10, once a review has findings), human QA passed (10, once there are scenarios for a human). Rounded down; empty stages are left out. `--line` prints one line for a status line. `status` includes the bars. |
 | `next` | Modules whose dependencies are done, i.e. what to implement next (these can run in parallel) |
 | `context <id>` | The implementation brief for one module: its contract, the dependency signatures inlined, its files and the rules |
 | `verify [--run]` | Blueprint validity + contract drift + import boundaries (+ typecheck/test commands) |
@@ -485,6 +555,11 @@ bun ~/.claude/skills/architect-first/scripts/af.ts <command>
 | `review verify <id…> --confirm\|--reject --reason "…"` | Record how a finding was checked; rejected = false positive |
 | `review resolve <id…> [--wontfix --reason "…"]` | Fixed, or deliberately not fixed |
 | `review report` | The consolidated report (open findings by severity with evidence and fix); also written to `.architect/REVIEW.md` |
+| `qa` | QA handoff sources: requirements (scope, flows, constraints), flows and their end-to-end tests, behaviors and invariants still without a real test, review findings, env variables, ports, libraries |
+| `qa add <type> <priority> "<scenario>" --step …… --expect … --source a,b [--automated\|--partial <file[:test]>]` | Record a scenario to test, traced to its source. An automated claim must cite a real test that isn't a todo |
+| `qa result <id…> --pass\|--fail [--note …]` | Record what the person who ran it reported (human scenarios only) |
+| `qa remove <id…>` | Drop scenarios |
+| `qa report` | The handoff: what needs a human, by type and priority, and what automated tests cover; also written to `.architect/QA.md` |
 | `scan [--src dir] [--depth n] [--language id]` | Facts about an existing codebase for a refactor, no blueprint needed: top-level parts and their imports, cycles, unused and rarely used packages, duplicated blocks, large files, hidden dependencies, generic-looking code |
 | `graph [--mermaid]` | Dependency order, or a Mermaid diagram |
 | `docs` | Generate `.architect/ARCHITECTURE.md` |
@@ -503,6 +578,7 @@ How the overall percentage is built:
 | tests written | behaviors, subscriptions and invariants whose test is no longer a todo | 25 |
 | integration (flows) | end-to-end flow tests that are written | 10 |
 | review findings closed | review findings that are resolved, won't-fix or rejected (open = unverified or confirmed) | 10 |
+| human QA passed | QA scenarios for a human (manual or partly automated) that the person who ran them reported as passed | 10 |
 
 A stage with nothing to count (say, a project without flows) is left out and the other weights scale up. The percentage is rounded down, so 100% means nothing is left to fill in. It measures how much is filled in, not whether it works: `af verify --run` is what tells you the code compiles and the tests pass. `task-store` and `app` count as complete right away because a port and a composition root have nothing to implement.
 
@@ -521,6 +597,7 @@ A stage with nothing to count (say, a project without flows) is left out and the
 | Orphans | files under `srcRoot` that belong to no module (reported as a warning; Rust `main.rs`, `lib.rs`, `bin/*` are exempt) |
 | Progress | stubs, test todos and end-to-end flow todos remaining |
 | Review | confirmed critical/high review findings still open (fails verify); unverified or medium/low open findings (warning) |
+| QA handoff | failed critical/high QA scenarios (fails verify); other failures and scenarios not yet run (warning) |
 | Commands | typecheck/test failures (only the last 40 lines are shown, to save tokens) |
 
 ---
@@ -533,6 +610,8 @@ A stage with nothing to count (say, a project without flows) is left out and the
   blueprint.json      architecture + contracts (source of truth)
   decisions.md        append-only log of contract/architecture changes
   ARCHITECTURE.md     generated human-readable view — don't edit
+  review.json         review findings (af review); REVIEW.md is the generated report
+  qa.json             QA handoff scenarios (af qa); QA.md is the generated handoff
 src/<module>/         file names depend on the adapter
   contract.ts         generated (composition roots: generated wiring)
   testing.ts          generated fakes (services and ports)
@@ -675,7 +754,7 @@ The full guide, covering the interface, the rules every adapter must follow and 
 ```
 skill/                      the skill (symlinked into ~/.claude/skills/)
   SKILL.md                  rules + phase router
-  phases/                   discover, research, design, specify, scaffold, verify, implement, audit, review, refactor, new-language
+  phases/                   discover, research, design, specify, scaffold, verify, implement, audit, review, qa-handoff, refactor, new-language
   reference/blueprint.md    compact field reference Claude reads during design/specify
   scripts/af.ts             CLI entry
   scripts/lib/
@@ -685,6 +764,7 @@ skill/                      the skill (symlinked into ~/.claude/skills/)
     libs.ts                 library research: deps.dev evidence, npm/crates + GitHub search, policy verdicts
     scan.ts                 af scan: facts about an existing codebase for a refactor
     review.ts               af review: change detection, review context, static checks, findings store
+    qa.ts                   af qa: handoff sources, scenario store, automation checks, the QA.md report
     languages/              language adapters + registry + guide (README.md)
   templates/                empty blueprint, requirements/decisions templates, worked example
 test/
@@ -694,6 +774,8 @@ test/
   libs.test.ts              library verdicts, package detection, third-party import enforcement (offline)
   rust.test.ts              generated crate passes cargo check/test; gaps are compile errors (skipped without cargo)
   iteration.test.ts         subscriptions, flows, reopen/approve, edit commands, test-import and Rust scanner rules
+  review.test.ts            af review: change detection, static checks, findings lifecycle
+  qa.test.ts                af qa: sources, todo detection per adapter, automation checks, results
 ```
 
 Development:

@@ -48,6 +48,22 @@ import {
   reviewContext,
   saveReview,
 } from "./lib/review";
+import {
+  QA_PRIORITIES,
+  QA_TYPES,
+  type QaPriority,
+  type QaType,
+  type Scenario,
+  checkCoverage,
+  checkSource,
+  formatQaBrief,
+  formatQaReport,
+  loadQa,
+  nextQaId,
+  qaContext,
+  qaCounts,
+  saveQa,
+} from "./lib/qa";
 import { GITHUB_LANGUAGES, REGISTRIES, SEARCHABLE, formatRow, githubSearch, judge, packageInfo, searchPackages, toRegistry } from "./lib/libs";
 import { normPkg } from "./lib/blueprint";
 
@@ -109,6 +125,18 @@ const HELP = `architect-first (af)
   review resolve <id…> [--wontfix --reason "…"]
                               fixed (or deliberately not fixed, with a reason)
   review report               consolidated report; also written to .architect/REVIEW.md
+  qa                          QA handoff sources: requirements, flows and their e2e tests, behaviors
+                              and invariants still without a real test, review findings, env variables,
+                              ports and their implementations, libraries, plus the scenarios so far
+  qa add <type> <priority> "<scenario>" --step "…"… --expect "…" --source a,b
+         [--automated <test file[:name]> | --partial <test file[:name]>]
+                              record a scenario to test (type: ${["functional", "edge", "security", "ux", "integration", "environment"].join("|")};
+                              priority: critical|high|medium|low); source: flow:<id>, <module>[.<fn>],
+                              R-001, D-001 or req:<text>; without --automated it needs a human
+  qa result <id…> --pass|--fail [--note "…"]
+                              record what the person who ran it reported (never on your own)
+  qa remove <id…>             drop scenarios
+  qa report                   the handoff; also written to .architect/QA.md
   graph [--mermaid]           dependency order (or mermaid diagram)
   docs                        write .architect/ARCHITECTURE.md (generated view)
 
@@ -328,6 +356,7 @@ async function printProgress(root: string, bp: Blueprint) {
   out(`${"overall".padEnd(25)}${bar(p.percent, 100)} ${String(p.percent).padStart(3)}%   ${p.complete}/${p.modules} modules complete`);
   for (const s of p.stages)
     out(`  ${s.label.padEnd(23)}${bar(s.done, s.total)} ${String(Math.floor((100 * s.done) / s.total)).padStart(3)}%   ${s.done}/${s.total} ${s.unit}`);
+  if (p.qaFailed) out(`Failed QA scenarios: ${p.qaFailed}; see \`af qa report\`.`);
   if (p.openFindings) out(`Open review findings: ${p.openFindings}${p.openSevere ? ` (${p.openSevere} confirmed critical/high)` : ""}; see \`af review report\`.`);
   out("Counted from stubs, test todos and review findings; `af verify --run` shows whether it passes.");
 }
@@ -466,6 +495,93 @@ const commands: Record<string, () => Promise<void>> = {
       return;
     }
     fail(`Unknown: af review ${sub}. Use add | verify | resolve | report (or no subcommand to start a round).`);
+  },
+
+  async qa() {
+    const { root, bp } = await ctx();
+    const sub = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
+    const state = (await loadQa(root)) ?? { scenarios: [] };
+    const today = new Date().toISOString().slice(0, 10);
+    const pick = () => {
+      const ids = args.slice(1).filter((a) => !a.startsWith("--"));
+      const found = ids.map((id) => state.scenarios.find((x) => x.id.toLowerCase() === id.toLowerCase()));
+      const missing = ids.filter((_, i) => !found[i]);
+      if (!ids.length || missing.length) return { error: missing.length ? `Unknown scenario(s): ${missing.join(", ")}` : "Name at least one scenario id (Q-001…)" };
+      return { list: found as Scenario[] };
+    };
+
+    if (!sub) return out(formatQaBrief(await qaContext(root, bp), await loadQa(root)));
+    if (sub === "add") {
+      const usage = 'Usage: af qa add <type> <priority> "<scenario>" --step "…"… --expect "…" --source a,b [--automated <test file[:name]> | --partial <test file[:name]>]';
+      const steps = takeAll("--step").map((x) => x.trim()).filter(Boolean);
+      const expected = take("--expect")?.trim();
+      const sources = list(take("--source"));
+      const automated = take("--automated");
+      const partial = take("--partial");
+      const [, type, priority, ...rest] = args.filter((a) => !a.startsWith("--"));
+      const scenario = rest.join(" ").trim();
+      if (!type || !priority || !scenario || !expected) return fail(usage);
+      if (!(QA_TYPES as readonly string[]).includes(type)) return fail(`Unknown type "${type}". Use one of: ${QA_TYPES.join(", ")}`);
+      if (!(QA_PRIORITIES as readonly string[]).includes(priority)) return fail(`Unknown priority "${priority}". Use one of: ${QA_PRIORITIES.join(", ")}`);
+      if (!steps.length) return fail("A scenario needs at least one concrete step: --step \"…\"");
+      // derived, not generic: every scenario names what it comes from
+      if (!sources.length) return fail("A scenario needs its source: --source flow:<id>, <module>[.<fn>], R-001, D-001 or req:<text>");
+      const review = await loadReview(root);
+      const bad = sources.map((x) => checkSource(x, bp, review)).filter(Boolean);
+      if (bad.length) return fail(bad.join("\n"));
+      if (automated && partial) return fail("Use either --automated or --partial, not both");
+      const coveredBy = automated ?? partial;
+      if (coveredBy && !existsSync(join(root, coveredBy.replace(/:[^/]*$/, ""))))
+        return fail(`No test file ${coveredBy.replace(/:[^/]*$/, "")}: cite the test that actually covers it`);
+      const [, coverFile, coverName] = coveredBy ? /^(.*?)(?::([^/]+))?$/.exec(coveredBy)! : [];
+      const todo = coverFile ? await checkCoverage(root, bp, sources, coverFile, coverName) : null;
+      if (todo) return fail(todo);
+      if (state.scenarios.some((x) => x.scenario === scenario)) return fail("A scenario with this text already exists");
+      const x: Scenario = {
+        id: nextQaId(state),
+        type: type as QaType,
+        priority: priority as QaPriority,
+        scenario,
+        steps,
+        expected,
+        sources,
+        automation: automated ? "automated" : partial ? "partial" : "manual",
+        ...(coveredBy ? { coveredBy } : {}),
+        created: today,
+      };
+      state.scenarios.push(x);
+      await saveQa(root, state);
+      return out(`Recorded ${x.id} [${x.priority}/${x.type}] ${x.scenario}  (${x.automation === "automated" ? `automated: ${coveredBy}` : x.automation === "partial" ? `needs a human; partly automated: ${coveredBy}` : "needs a human"})`);
+    }
+    if (sub === "result") {
+      const pass = args.includes("--pass");
+      if (pass === args.includes("--fail")) return fail('Usage: af qa result <id…> --pass|--fail [--note "…"]');
+      const note = take("--note")?.trim();
+      const r = pick();
+      if ("error" in r) return fail(r.error!);
+      const auto = r.list.filter((x) => x.automation === "automated");
+      if (auto.length) return fail(`${auto.map((x) => x.id).join(", ")}: covered by automated tests; \`af verify --run\` reports those`);
+      for (const x of r.list) x.result = { status: pass ? "pass" : "fail", date: today, ...(note ? { note } : {}) };
+      await saveQa(root, state);
+      return out(`${pass ? "Passed" : "Failed"}: ${r.list.map((x) => x.id).join(", ")}`);
+    }
+    if (sub === "remove") {
+      const r = pick();
+      if ("error" in r) return fail(r.error!);
+      state.scenarios = state.scenarios.filter((x) => !r.list.includes(x));
+      await saveQa(root, state);
+      return out(`Removed: ${r.list.map((x) => x.id).join(", ")}`);
+    }
+    if (sub === "report") {
+      if (!state.scenarios.length) return fail("No scenarios yet. Run `af qa` and derive them with `af qa add`.");
+      const p = await projectProgress(root, bp);
+      const text = formatQaReport(state, bp.project.name, `${p.percent}% overall per \`af progress\`; run \`af verify --run\` for the automated result`);
+      await Bun.write(join(root, ARCH_DIR, "QA.md"), text);
+      out(text.trimEnd());
+      if (qaCounts(state).failedSevere) exitCode = 1;
+      return;
+    }
+    fail(`Unknown: af qa ${sub}. Use add | result | remove | report (or no subcommand for the sources).`);
   },
 
   async languages() {
@@ -688,6 +804,11 @@ const commands: Record<string, () => Promise<void>> = {
           `${c.resolved} resolved, ${c.wontfix} won't fix, ${c.rejected} rejected as false positives`,
       );
     }
+    const qa = await loadQa(root);
+    if (qa) {
+      const c = qaCounts(qa);
+      out(`${fl || rv ? "" : "\n"}qa: ${c.total} scenario(s) (${c.automated} automated, ${c.human} for a human): ${c.passed} passed, ${c.failed} failed, ${c.untested} untested`);
+    }
     out();
     await printProgress(root, bp);
   },
@@ -899,6 +1020,17 @@ const commands: Record<string, () => Promise<void>> = {
       if (c.unverified) out(`  ! ${c.unverified} unverified finding(s): verify them (\`af review verify\`)`);
       if (c.confirmed > severe.length) out(`  ! ${c.confirmed - severe.length} confirmed medium/low finding(s) open`);
       if (!c.open) out(`  ✓ no open findings (round ${rv.round})`);
+    }
+
+    const qa = await loadQa(root);
+    if (qa) {
+      out("QA handoff:");
+      const c = qaCounts(qa);
+      const failedQa = qa.scenarios.filter((x) => x.result?.status === "fail");
+      for (const x of failedQa) out(`  ${x.priority === "critical" || x.priority === "high" ? "✗" : "!"} ${x.id} [${x.priority}/${x.type}] failed: ${x.scenario}`);
+      if (c.failedSevere) failed = true;
+      if (c.untested) out(`  ! ${c.untested} scenario(s) not yet run by a person (\`af qa report\`)`);
+      if (!failedQa.length && !c.untested) out(`  ✓ ${c.passed} human scenario(s) passed, ${c.automated} automated`);
     }
 
     if (run) {

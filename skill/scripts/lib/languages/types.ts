@@ -136,4 +136,11 @@ export interface LanguageAdapter {
 
   /** Extra adapter-specific lines for the `af context` brief (e.g. how to test with fakes) */
   contextNotes?(bp: Blueprint, m: Module): string[];
+
+  /**
+   * Optional: which of `cases` (behaviors of `fn`, or the module's invariants when `fn` is null) still
+   * have a pending (todo) test in the module's test file. Used by `af qa` to tell what is already
+   * automated. Without it, only module-level todo counts are known.
+   */
+  pendingCases?(testText: string, m: Module, fn: ApiFn | null, cases: string[]): string[];
 }

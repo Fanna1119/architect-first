@@ -145,6 +145,10 @@ export function renderDescribe(m: Module, a: ApiFn): string {
 
 export const hasDescribe = (text: string, m: Module, a: ApiFn) => text.includes(describeName(m, a));
 
+/** Cases whose generated `test.todo("<case>")` is still in the file */
+export const pendingEsCases = (text: string, _m: Module, _fn: ApiFn | null, cases: string[]) =>
+  cases.filter((c) => text.includes(`test.todo(${JSON.stringify(c)})`));
+
 export function renderTestFile(bp: Blueprint, m: Module): string | null {
   const kind = kindOf(m);
   if (kind === "port" || kind === "composition") return null;

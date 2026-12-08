@@ -4,6 +4,7 @@ import { type Blueprint, type Module, STUB_MARKER, apiOf, kindOf, modulePath, no
 import { adapterFor } from "./languages";
 import { moduleFiles } from "./project";
 import { counts, loadReview } from "./review";
+import { loadQa, qaCounts } from "./qa";
 
 /** Source files of the project's language under `dir` (absolute paths) */
 export async function listFiles(root: string, bp: Blueprint, dir: string): Promise<string[]> {
@@ -180,7 +181,7 @@ export async function flowStats(root: string, bp: Blueprint): Promise<FlowStats 
 }
 
 export type Stage = { label: string; done: number; total: number; unit: string; weight: number };
-export type Progress = { percent: number; stages: Stage[]; complete: number; modules: number; openFindings: number; openSevere: number };
+export type Progress = { percent: number; stages: Stage[]; complete: number; modules: number; openFindings: number; openSevere: number; qaFailed: number; qaUntested: number };
 
 /** How far the blueprint has made it into working code, counted from approvals, files, stubs and test todos */
 export async function projectProgress(root: string, bp: Blueprint): Promise<Progress> {
@@ -200,6 +201,7 @@ export async function projectProgress(root: string, bp: Blueprint): Promise<Prog
   }
   const fl = await flowStats(root, bp);
   const review = counts(await loadReview(root));
+  const qa = qaCounts(await loadQa(root));
   const modules = bp.modules.length;
   const stages: Stage[] = [
     { label: "contracts approved", done: approved, total: modules, unit: "modules", weight: 15 },
@@ -209,11 +211,13 @@ export async function projectProgress(root: string, bp: Blueprint): Promise<Prog
     { label: "integration (flows)", done: fl ? Math.max(0, fl.written - fl.todos) : 0, total: fl?.flows ?? 0, unit: "flows", weight: 10 },
     // review findings count once recorded: open ones (unverified or confirmed) hold progress back
     { label: "review findings closed", done: review.total - review.open, total: review.total, unit: "findings", weight: 10 },
+    // only scenarios a person has to run; automated ones are covered by "tests written"
+    { label: "human QA passed", done: qa.passed, total: qa.human, unit: "scenarios", weight: 10 },
   ].filter((s) => s.total > 0);
   const weight = stages.reduce((n, s) => n + s.weight, 0);
   const sum = stages.reduce((n, s) => n + (s.weight * s.done) / s.total, 0);
   // rounded down, so 100% only ever means nothing is left
-  return { percent: weight ? Math.floor((100 * sum) / weight + 1e-9) : 0, stages, complete, modules, openFindings: review.open, openSevere: review.openSevere };
+  return { percent: weight ? Math.floor((100 * sum) / weight + 1e-9) : 0, stages, complete, modules, openFindings: review.open, openSevere: review.openSevere, qaFailed: qa.failed, qaUntested: qa.untested };
 }
 
 export const bar = (done: number, total: number, width = 20) => {
