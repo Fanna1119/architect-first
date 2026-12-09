@@ -10,7 +10,7 @@
  */
 import { join, relative } from "node:path";
 import { mkdirSync } from "node:fs";
-import { ARCH_DIR, type Blueprint, type Flow, kindOf, testGroups } from "./blueprint";
+import { archDir, archPath, type Blueprint, type Flow, kindOf, testGroups } from "./blueprint";
 import { adapterFor } from "./languages";
 import { flowStats, listFiles } from "./inspect";
 import { moduleFiles } from "./project";
@@ -43,13 +43,13 @@ export type QaState = { scenarios: Scenario[] };
 const QA_FILE = "qa.json";
 
 export async function loadQa(root: string): Promise<QaState | null> {
-  const f = Bun.file(join(root, ARCH_DIR, QA_FILE));
+  const f = Bun.file(archPath(root, QA_FILE));
   return (await f.exists()) ? ((await f.json()) as QaState) : null;
 }
 
 export async function saveQa(root: string, s: QaState): Promise<void> {
-  mkdirSync(join(root, ARCH_DIR), { recursive: true });
-  await Bun.write(join(root, ARCH_DIR, QA_FILE), JSON.stringify(s, null, 2) + "\n");
+  mkdirSync(archPath(root), { recursive: true });
+  await Bun.write(archPath(root, QA_FILE), JSON.stringify(s, null, 2) + "\n");
 }
 
 export const nextQaId = (s: QaState) => `Q-${String(Math.max(0, ...s.scenarios.map((x) => Number(x.id.slice(2)) || 0)) + 1).padStart(3, "0")}`;
@@ -127,7 +127,7 @@ type FlowCoverage = { flow: Flow; test: "written" | "pending" | "missing" };
 export async function qaContext(root: string, bp: Blueprint) {
   const lang = adapterFor(bp);
   // requirements: scope and key flows, as written
-  const req = Bun.file(join(root, ARCH_DIR, "requirements.md"));
+  const req = Bun.file(archPath(root, "requirements.md"));
   const reqText = (await req.exists()) ? (await req.text()).replace(/<!--[\s\S]*?-->/g, "") : "";
   const section = (name: RegExp) => {
     const parts = reqText.split(/^## /m);
@@ -194,7 +194,7 @@ export async function qaContext(root: string, bp: Blueprint) {
 export function formatQaBrief(c: Awaited<ReturnType<typeof qaContext>>, state: QaState | null): string {
   const L: string[] = [`QA handoff sources for ${c.project}`];
   const list = (title: string, items: string[], empty = "none") => L.push("", title, ...(items.length ? items.map((i) => `  ${i}`) : [`  ${empty}`]));
-  list("Requirements, scope (.architect/requirements.md):", c.scope, "none written");
+  list(`Requirements, scope (${archDir()}/requirements.md):`, c.scope, "none written");
   list("Requirements, key flows:", c.keyFlows, "none written");
   list("Requirements, constraints (platforms, browsers, performance, data):", c.constraints, "none written");
   list(

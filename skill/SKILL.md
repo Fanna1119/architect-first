@@ -37,6 +37,8 @@ Useful facts:
 
 **Languages.** The generated files come from the *language adapter* named by `config.language`. `typescript` and `rust` are built in. Others live in `.architect/languages/<id>/` (project) or `~/.architect-first/languages/<id>/` (user), and `$AF languages` lists them. If the project's language or framework has no adapter, say so and offer `new-language <id>`. Phases 1–3 work without one, but a hand-written imitation of a scaffold won't pass `af verify`.
 
+**Workspaces.** A large codebase can be split into subsystems, each with its own blueprint, language and owners. `.architect/workspace.json` lists them, and each subsystem's architecture files live in `.architect/subsystems/<id>/`. Every command then works on one subsystem: the one named with `--in <id>`, or the one whose folder holds the current directory. Within a subsystem, the phases work exactly as in a single project. At the repository root, `status`, `progress`, `graph`, `validate`, `verify` and `next` cover every subsystem. `af workspace` lists the subsystems; `af workspace add <id> --path <dir>` adds one. Suggest a workspace when a project grows past roughly 50 modules or several teams.
+
 ## Phases
 
 Each phase has its own file. Read the one for the current step when you get there.

@@ -625,6 +625,40 @@ src/<module>/         file names depend on the adapter
   impl.test.ts        yours (created once; new tests appended on contract changes)
 ```
 
+### Workspaces: large codebases
+
+When one blueprint gets too big (dozens of modules, several teams or several languages), split the codebase into **subsystems**. Each subsystem has its own blueprint, language and owners, and every phase works in it exactly as in a single project. All architecture files stay in the root `.architect/`; the code folders hold only code.
+
+```
+.architect/
+  workspace.json            subsystems, their folders, layers and owners
+  languages/<id>/           project adapters, shared by every subsystem
+  subsystems/
+    imaging/  blueprint.json  requirements.md  decisions.md  review.json  qa.json …
+    filters/  …
+imaging/src/…               code only
+filters/src/…
+```
+
+```sh
+af workspace init image-editor                 # or: --as <id> turns an existing blueprint into the first subsystem
+af workspace add imaging --path imaging --layer core --owners @imaging-team
+af workspace add filters --path filters --layer features
+```
+
+Commands work on one subsystem: `--in imaging`, or whichever subsystem's folder you're in. At the repository root, `af status`, `progress`, `graph`, `validate`, `verify` and `next` cover every subsystem. `verify` runs them in parallel, one line each:
+
+```
+$ af verify
+✗ imaging
+    ✗ imaging/src/task/extra.ts: [task] imports [todo-list] but does not declare it in dependsOn  (../todo-list/impl)
+✓ filters
+
+1/2 subsystem(s) pass; details: af verify --in <subsystem>
+```
+
+Dependencies between subsystems (`"imaging:canvas"`, through published contracts) are the next step and not available yet.
+
 ---
 
 ## Dependency injection

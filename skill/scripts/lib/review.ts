@@ -11,7 +11,7 @@
  */
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
-import { ARCH_DIR, BLUEPRINT_FILE, type Blueprint, type Module, STUB_MARKER, contractHash, kindOf, modulePath } from "./blueprint";
+import { BLUEPRINT_FILE, archDir, archPath, type Blueprint, type Module, STUB_MARKER, contractHash, kindOf, modulePath } from "./blueprint";
 import type { LanguageAdapter } from "./languages";
 import { boundaryCheck, entryPointMatchers, generatedDrift, isEntryPoint, ownerResolver } from "./inspect";
 import { moduleFiles } from "./project";
@@ -54,13 +54,13 @@ export const OPEN: Status[] = ["unverified", "confirmed"];
 const today = () => new Date().toISOString().slice(0, 10);
 
 export async function loadReview(root: string): Promise<ReviewState | null> {
-  const f = Bun.file(join(root, ARCH_DIR, REVIEW_FILE));
+  const f = Bun.file(archPath(root, REVIEW_FILE));
   return (await f.exists()) ? ((await f.json()) as ReviewState) : null;
 }
 
 export async function saveReview(root: string, state: ReviewState): Promise<void> {
-  mkdirSync(join(root, ARCH_DIR), { recursive: true });
-  await Bun.write(join(root, ARCH_DIR, REVIEW_FILE), JSON.stringify(state, null, 2) + "\n");
+  mkdirSync(archPath(root), { recursive: true });
+  await Bun.write(archPath(root, REVIEW_FILE), JSON.stringify(state, null, 2) + "\n");
 }
 
 export function nextId(state: ReviewState): string {
@@ -209,7 +209,7 @@ export async function reviewContext(root: string, changes: ChangeSet, lang: Lang
       if (a === abs(f.impl)) role = "impl";
       else if (a === abs(f.index)) role = "public surface";
     }
-    if (file.path === `${ARCH_DIR}/${BLUEPRINT_FILE}`) role = "blueprint";
+    if (file.path === `${archDir()}/${BLUEPRINT_FILE}`) role = "blueprint";
     return { file, module: m, role, generated, test };
   });
 
@@ -276,7 +276,7 @@ export async function reviewContext(root: string, changes: ChangeSet, lang: Lang
     for (const m of bp.modules) {
       const contractChanged = !!(m.status === "approved" && m.approvedHash && m.approvedHash !== contractHash(m));
       if (contractChanged && blueprintChanged)
-        push({ lens: "architecture", severity: "high", file: `${ARCH_DIR}/${BLUEPRINT_FILE}`, title: `[${m.id}] approved contract changed without reopening it`, evidence: "contract hash differs from the approved one; af reopen with a decision first", certain: true });
+        push({ lens: "architecture", severity: "high", file: `${archDir()}/${BLUEPRINT_FILE}`, title: `[${m.id}] approved contract changed without reopening it`, evidence: "contract hash differs from the approved one; af reopen with a decision first", certain: true });
       if (affected.has(m.id) || contractChanged)
         modules.push({ m, dependsOn: m.dependsOn ?? [], usedBy: bp.modules.filter((o) => o.dependsOn?.includes(m.id)).map((o) => o.id), contractChanged });
     }
@@ -333,7 +333,7 @@ async function importersOf(root: string, lang: LanguageAdapter, bp: Blueprint | 
 }
 
 async function decisionsAbout(root: string, ids: string[]): Promise<string[]> {
-  const f = Bun.file(join(root, ARCH_DIR, "decisions.md"));
+  const f = Bun.file(archPath(root, "decisions.md"));
   if (!ids.length || !(await f.exists())) return [];
   const text = (await f.text()).replace(/<!--[\s\S]*?-->/g, "");
   return text
@@ -344,7 +344,7 @@ async function decisionsAbout(root: string, ids: string[]): Promise<string[]> {
 }
 
 async function readRules(root: string): Promise<string | null> {
-  const f = Bun.file(join(root, ARCH_DIR, "review-rules.md"));
+  const f = Bun.file(archPath(root, "review-rules.md"));
   if (!(await f.exists())) return null;
   const text = (await f.text()).replace(/<!--[\s\S]*?-->/g, "").trim();
   return text || null;
@@ -428,7 +428,7 @@ export function formatBrief(ctx: ReviewContext, state: ReviewState, added: Findi
     for (const i of ctx.importers.slice(0, cap)) L.push(`  ${i.file} ← ${i.importedBy.slice(0, 6).join(", ")}${i.importedBy.length > 6 ? ` … +${i.importedBy.length - 6}` : ""}`);
   }
   if (ctx.decisions.length) L.push("", "Decisions about these modules (decisions.md):", ...ctx.decisions.map((d) => `  ${d}`));
-  L.push("", ctx.rules ? `Project review rules (.architect/review-rules.md):\n${ctx.rules.split("\n").map((l) => "  " + l).join("\n")}` : "Project review rules: none (.architect/review-rules.md)");
+  L.push("", ctx.rules ? `Project review rules (${archDir()}/review-rules.md):\n${ctx.rules.split("\n").map((l) => "  " + l).join("\n")}` : `Project review rules: none (${archDir()}/review-rules.md)`);
 
   L.push("", `Static checks: ${added.length} new finding(s)${autoResolved.length ? `, ${autoResolved.length} resolved (no longer detected)` : ""}`);
   for (const f of added.slice(0, cap)) L.push(`  ${findingLine(f)}`);

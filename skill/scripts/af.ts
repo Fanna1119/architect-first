@@ -4,9 +4,10 @@
  * Usage: bun af.ts <command> [args] [--root <dir>]
  */
 import { dirname, join, relative } from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync } from "node:fs";
 import {
-  ARCH_DIR,
+  archDir,
+  archPath,
   BLUEPRINT_FILE,
   type Blueprint,
   camel,
@@ -66,7 +67,21 @@ import {
   saveQa,
 } from "./lib/qa";
 import { GITHUB_LANGUAGES, REGISTRIES, SEARCHABLE, formatRow, githubSearch, judge, packageInfo, searchPackages, toRegistry } from "./lib/libs";
-import { normPkg } from "./lib/blueprint";
+import { normPkg, setArchDir } from "./lib/blueprint";
+import {
+  type Subsystem,
+  type Workspace,
+  SUBSYSTEMS_DIR,
+  WORKSPACE_FILE,
+  getSubsystem,
+  isWorkspace,
+  loadWorkspace,
+  saveWorkspace,
+  subsystemArchDir,
+  subsystemAt,
+  subsystemOrder,
+  validateWorkspace,
+} from "./lib/workspace";
 
 const HELP = `architect-first (af)
 
@@ -144,7 +159,18 @@ const HELP = `architect-first (af)
   graph [--mermaid]           dependency order (or mermaid diagram)
   docs                        write .architect/ARCHITECTURE.md (generated view)
 
+  Workspaces (a large codebase split into subsystems; every architecture file stays in the root .architect/):
+  workspace                   list the subsystems
+  workspace init [name] [--as <id>]
+                              create .architect/workspace.json; an existing blueprint becomes subsystem <id>
+                              (its files move to .architect/subsystems/<id>/)
+  workspace add <id> --path <dir> [--src <dir>] [--language L] [--layer L] [--owners a,b] [--summary "…"]
+                              add a subsystem whose code lives in <dir>
+  In a workspace, commands work on one subsystem: --in <id>, or the subsystem whose folder holds the
+  current directory. At the root, status, progress, graph, validate, verify and next cover every subsystem.
+
   --root <dir>                project root (default: nearest dir containing .architect/)
+  --in <subsystem>            the workspace subsystem to work on
 `;
 
 const argv = process.argv.slice(2);
@@ -176,6 +202,7 @@ const baseOpt = option("--base");
 const evidenceOpt = option("--evidence");
 const fixOpt = option("--fix");
 const depthOpt = option("--depth");
+const inOpt = option("--in");
 const [cmd, ...args] = argv;
 const out = (s = "") => console.log(s);
 let exitCode = 0;
@@ -186,8 +213,12 @@ const fail = (s: string) => {
 
 async function ctx(): Promise<{ root: string; bp: Blueprint }> {
   const root = rootOpt ?? findRoot();
-  if (!root || !existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE))) {
-    console.error(`No ${ARCH_DIR}/${BLUEPRINT_FILE} found. Run \`af init\` first.`);
+  if (workspace && !subsystem) {
+    console.error(needSubsystem());
+    process.exit(1);
+  }
+  if (!root || !existsSync(archPath(root, BLUEPRINT_FILE))) {
+    console.error(`No ${archDir()}/${BLUEPRINT_FILE} found. Run \`af init\` first.`);
     process.exit(1);
   }
   return { root, bp: await loadBlueprint(root) };
@@ -365,41 +396,252 @@ async function printProgress(root: string, bp: Blueprint) {
   out("Counted from stubs, test todos and review findings; `af verify --run` shows whether it passes.");
 }
 
+const ARCH_DIR_NAME = ".architect";
+
+/**
+ * Create a blueprint (with schema and templates) in the architecture folder in use.
+ * `base` is the folder holding the code, relative to the root: "." for a project, the subsystem's path in a workspace.
+ */
+const refuse = (msg: string) => (fail(msg), false);
+
+async function createBlueprint(root: string, opts: { name: string; base: string; src?: string }): Promise<boolean> {
+  const dir = archPath(root);
+  if (existsSync(join(dir, BLUEPRINT_FILE))) return refuse(`${archDir()}/${BLUEPRINT_FILE} already exists`);
+  const templates = join(import.meta.dir, "..", "templates");
+  const bp = (await Bun.file(join(templates, "blueprint.empty.json")).json()) as Blueprint;
+  const available = ADAPTERS.map((a) => a.id).join(", ");
+  let adapter = languageOpt ? findAdapter(languageOpt) : undefined;
+  if (languageOpt && !adapter) return refuse(`Unknown language "${languageOpt}". Available: ${available}`);
+  const codeDir = join(root, opts.base);
+  if (!adapter) {
+    // auto-detect from marker files (in the subsystem's folder first); never guess when it's ambiguous or empty
+    let found = detectAdapters(codeDir);
+    if (!found.length && opts.base !== ".") found = detectAdapters(root);
+    if (found.length !== 1)
+      return refuse(
+        found.length
+          ? `Several languages detected (${found.map((a) => a.id).join(", ")}). Pass --language <id>.`
+          : `No language detected (no ${ADAPTERS.flatMap((a) => a.detect).join(", ")}). Pass --language <id>: ${available}`,
+      );
+    adapter = found[0]!;
+  }
+  mkdirSync(dir, { recursive: true });
+  bp.project.name = opts.name;
+  await Bun.write(join(dir, SCHEMA_FILE), Bun.file(SCHEMA_PATH));
+  const own = adapter.initConfig?.(codeDir) ?? {};
+  bp.config = { ...bp.config, ...adapter.defaults, ...own, language: adapter.id, layers: bp.config.layers };
+  if (opts.base !== ".") {
+    // every path in a blueprint is relative to the repository root
+    const under = (p: string) => join(opts.base, p);
+    bp.config.srcRoot = opts.src ?? under(own.srcRoot ?? adapter.defaults.srcRoot ?? "src");
+    bp.config.flowTests = under(own.flowTests ?? adapter.defaults.flowTests ?? adapter.flowTestFile);
+    if (bp.config.commands)
+      bp.config.commands = Object.fromEntries(Object.entries(bp.config.commands).map(([k, c]) => [k, `cd ${opts.base} && ${c}`]));
+  } else if (opts.src) bp.config.srcRoot = opts.src;
+  await saveBlueprint(root, bp);
+  for (const f of ["requirements.md", "research.md", "decisions.md"])
+    if (!existsSync(join(dir, f))) await Bun.write(join(dir, f), Bun.file(join(templates, f)));
+  out(`Created ${archDir()}/{blueprint.json,${SCHEMA_FILE},requirements.md,research.md,decisions.md} (language: ${adapter.id}${opts.base !== "." ? `, sources: ${bp.config.srcRoot}` : ""})`);
+  return true;
+}
+
+function needSubsystem(): string {
+  const ids = workspace!.subsystems.map((s) => s.id);
+  return ids.length
+    ? `This is a workspace: pass --in <subsystem> (${ids.join(", ")}), or run af inside a subsystem's folder.`
+    : "This is a workspace without subsystems yet: add one with `af workspace add <id> --path <dir>`.";
+}
+
+/** Run `fn` once per subsystem, with the architecture folder switched to it */
+async function eachSubsystem<T>(root: string, fn: (s: Subsystem, bp: Blueprint) => Promise<T>): Promise<{ s: Subsystem; result: T }[]> {
+  const results: { s: Subsystem; result: T }[] = [];
+  for (const s of subsystemOrder(workspace!)) {
+    setArchDir(subsystemArchDir(s.id));
+    if (!existsSync(archPath(root, BLUEPRINT_FILE))) continue;
+    results.push({ s, result: await fn(s, await loadBlueprint(root)) });
+  }
+  setArchDir(ARCH_DIR_NAME);
+  return results;
+}
+
+/** The modules whose dependencies are implemented, plus the ones not scaffolded yet */
+async function readyModules(root: string, bp: Blueprint) {
+  const done = new Set<string>();
+  const stats = new Map<string, Awaited<ReturnType<typeof moduleStats>>>();
+  for (const m of bp.modules) {
+    const s = await moduleStats(root, bp, m);
+    stats.set(m.id, s);
+    if (s.state === "implemented" || s.state === "complete") done.add(m.id);
+  }
+  const ready = topoOrder(bp)
+    .filter((m) => !done.has(m.id) && stats.get(m.id)!.scaffolded && (m.dependsOn ?? []).every((d) => done.has(d)))
+    .map((m) => `${m.id}  (${stats.get(m.id)!.stubs} stubs, ${stats.get(m.id)!.todos} test todos)`);
+  const unscaffolded = bp.modules.filter((m) => !stats.get(m.id)!.scaffolded).map((m) => m.id);
+  return { ready, unscaffolded, allDone: done.size === bp.modules.length };
+}
+
+/** Commands at the root of a workspace, covering every subsystem */
+const workspaceCommands: Record<string, (root: string) => Promise<void>> = {
+  async status(root) {
+    const rows = await eachSubsystem(root, async (s, bp) => ({ bp, p: await projectProgress(root, bp) }));
+    out("subsystem".padEnd(20) + "layer".padEnd(12) + "language".padEnd(14) + "modules  progress");
+    for (const { s, result: { bp, p } } of rows) {
+      const extra = [p.openFindings ? `${p.openFindings} open finding(s)` : "", p.qaFailed ? `${p.qaFailed} failed QA` : ""].filter(Boolean).join(" · ");
+      out(
+        s.id.padEnd(20) + (s.layer ?? "").padEnd(12) + bp.config.language.padEnd(14) + `${p.complete}/${p.modules}`.padEnd(9) +
+          `${bar(p.percent, 100, 10)} ${String(p.percent).padStart(3)}%${extra ? `  ${extra}` : ""}`,
+      );
+    }
+    const missing = workspace!.subsystems.filter((s) => !rows.some((r) => r.s.id === s.id));
+    if (missing.length) out(`\nwithout a blueprint: ${missing.map((s) => s.id).join(", ")}`);
+    out("\nDetails: af status --in <subsystem>");
+  },
+  async progress(root) {
+    const rows = await eachSubsystem(root, async (_s, bp) => projectProgress(root, bp));
+    if (args.includes("--line")) {
+      const total = rows.reduce((n, r) => n + r.result.modules, 0);
+      const complete = rows.reduce((n, r) => n + r.result.complete, 0);
+      const pct = rows.length ? Math.floor(rows.reduce((n, r) => n + r.result.percent * Math.max(1, r.result.modules), 0) / Math.max(1, rows.reduce((n, r) => n + Math.max(1, r.result.modules), 0))) : 0;
+      return out(`architect-first ${bar(pct, 100, 10)} ${pct}% · ${complete}/${total} modules · ${rows.length} subsystem(s)`);
+    }
+    for (const { s, result: p } of rows) out(`${s.id.padEnd(25)}${bar(p.percent, 100)} ${String(p.percent).padStart(3)}%   ${p.complete}/${p.modules} modules complete`);
+    out("Per subsystem: af progress --in <subsystem>");
+  },
+  async graph() {
+    const ws = workspace!;
+    if (args.includes("--mermaid")) {
+      out("flowchart BT");
+      for (const s of ws.subsystems) out(`  ${s.id.replace(/-/g, "_")}["${s.id}${s.layer ? ` (${s.layer})` : ""}"]`);
+      return;
+    }
+    for (const s of subsystemOrder(ws)) out(`${(s.layer ?? "").padEnd(16)} ${s.id.padEnd(20)} ${s.path}${s.summary ? `  ${s.summary}` : ""}`);
+  },
+  async validate(root) {
+    const ws = workspace!;
+    const own = validateWorkspace(root, ws);
+    printIssues(own);
+    let errors = own.errors.length;
+    let warnings = own.warnings.length;
+    for (const { s, result: issues } of await eachSubsystem(root, async (_s, bp) => validate(bp))) {
+      if (!issues.errors.length && !issues.warnings.length) continue;
+      out(`\n${s.id}:`);
+      printIssues(issues);
+      errors += issues.errors.length;
+      warnings += issues.warnings.length;
+    }
+    out(`${errors} error(s), ${warnings} warning(s), ${ws.subsystems.length} subsystem(s)`);
+    if (errors) exitCode = 1;
+  },
+  async verify(root) {
+    const ws = workspace!;
+    const runs = await Promise.all(
+      subsystemOrder(ws).map(async (s) => {
+        const extra = argv.includes("--run") || args.includes("--run") ? ["--run"] : [];
+        const p = Bun.spawn(["bun", import.meta.path, "verify", ...extra, "--root", root, "--in", s.id], { stdout: "pipe", stderr: "pipe" });
+        const text = (await new Response(p.stdout).text()) + (await new Response(p.stderr).text());
+        return { s, code: await p.exited, text };
+      }),
+    );
+    for (const r of runs) {
+      out(`${r.code === 0 ? "✓" : "✗"} ${r.s.id}`);
+      if (r.code === 0) continue;
+      // only what failed; the full report is one `af verify --in <id>` away
+      const lines = r.text.trimEnd().split("\n");
+      const failed = lines.filter((l) => l.includes("✗")).map((l) => l.trim());
+      for (const l of failed.length ? failed : lines.slice(-10)) out(`    ${l}`);
+    }
+    const failed = runs.filter((r) => r.code !== 0).length;
+    out(`\n${runs.length - failed}/${runs.length} subsystem(s) pass${failed ? `; details: af verify --in <subsystem>` : ""}`);
+    if (failed) exitCode = 1;
+  },
+  async next(root) {
+    for (const { s, result } of await eachSubsystem(root, async (_s, bp) => readyModules(root, bp))) {
+      if (!result.ready.length && !result.unscaffolded.length) continue;
+      out(`${s.id}:`);
+      for (const line of result.ready) out(`  ${line}`);
+      if (result.unscaffolded.length) out(`  not scaffolded: ${result.unscaffolded.join(", ")}`);
+    }
+  },
+};
+
 const commands: Record<string, () => Promise<void>> = {
   ...editCommands,
   async init() {
     const root = rootOpt ?? process.cwd();
-    const dir = join(root, ARCH_DIR);
-    if (existsSync(join(dir, BLUEPRINT_FILE))) return fail(`${ARCH_DIR}/${BLUEPRINT_FILE} already exists`);
-    mkdirSync(dir, { recursive: true });
-    const templates = join(import.meta.dir, "..", "templates");
-    const bp = (await Bun.file(join(templates, "blueprint.empty.json")).json()) as Blueprint;
-    const available = ADAPTERS.map((a) => a.id).join(", ");
-    let adapter = languageOpt ? findAdapter(languageOpt) : undefined;
-    if (languageOpt && !adapter) return fail(`Unknown language "${languageOpt}". Available: ${available}`);
-    if (!adapter) {
-      // auto-detect from marker files; never guess when it's ambiguous or empty
-      const found = detectAdapters(root);
-      if (found.length !== 1)
-        return fail(
-          found.length
-            ? `Several languages detected (${found.map((a) => a.id).join(", ")}). Pass --language <id>.`
-            : `No language detected (no ${ADAPTERS.flatMap((a) => a.detect).join(", ")}). Pass --language <id>: ${available}`,
-        );
-      adapter = found[0]!;
+    if (workspace) return fail(`This is a workspace (${ARCH_DIR_NAME}/${WORKSPACE_FILE}). Add a subsystem with \`af workspace add <id> --path <dir>\`.`);
+    await createBlueprint(root, { name: args[0] ?? root.split("/").pop() ?? "project", base: "." });
+  },
+
+  async workspace() {
+    const root = rootOpt ?? findRoot() ?? process.cwd();
+    const sub = args[0];
+    // read here, not globally: --layer and --path mean something else to other commands
+    const local = (name: string) => {
+      const i = args.indexOf(name);
+      return i > 0 ? args[i + 1] : undefined;
+    };
+    const asOpt = local("--as");
+    const pathOpt = local("--path");
+    const layerOpt = local("--layer");
+    const ownersOpt = local("--owners");
+    const summaryOpt = local("--summary");
+    if (!sub) {
+      if (!workspace) return fail("Not a workspace. Create one with `af workspace init [name]`.");
+      out(`workspace ${workspace.name}: ${workspace.subsystems.length} subsystem(s)`);
+      for (const s of subsystemOrder(workspace))
+        out(`  ${s.id.padEnd(20)} ${(s.layer ?? "").padEnd(12)} ${s.path}${s.owners?.length ? `  owners: ${s.owners.join(", ")}` : ""}${s.summary ? `  ${s.summary}` : ""}`);
+      return;
     }
-    bp.project.name = args[0] ?? root.split("/").pop() ?? "project";
-    await Bun.write(join(dir, SCHEMA_FILE), Bun.file(SCHEMA_PATH));
-    bp.config = { ...bp.config, ...adapter.defaults, ...adapter.initConfig?.(root), language: adapter.id, layers: bp.config.layers };
-    await saveBlueprint(root, bp);
-    for (const f of ["requirements.md", "research.md", "decisions.md"])
-      if (!existsSync(join(dir, f))) await Bun.write(join(dir, f), Bun.file(join(templates, f)));
-    out(`Created ${ARCH_DIR}/{blueprint.json,${SCHEMA_FILE},requirements.md,research.md,decisions.md} (language: ${adapter.id})`);
+    if (sub === "init") {
+      if (workspace) return fail(`${ARCH_DIR_NAME}/${WORKSPACE_FILE} already exists`);
+      const name = args[1] && !args[1].startsWith("--") ? args[1] : (root.split("/").pop() ?? "workspace");
+      const ws: Workspace = { version: 1, name, subsystems: [] };
+      const arch = join(root, ARCH_DIR_NAME);
+      if (existsSync(join(arch, BLUEPRINT_FILE))) {
+        // the existing blueprint becomes the first subsystem; its architecture files move with it
+        if (!asOpt) return fail(`${ARCH_DIR_NAME}/${BLUEPRINT_FILE} exists: pass --as <id> to make it the first subsystem`);
+        const keep = new Set(["languages", SUBSYSTEMS_DIR, WORKSPACE_FILE]);
+        const dest = join(root, subsystemArchDir(asOpt));
+        mkdirSync(dest, { recursive: true });
+        const moved = readdirSync(arch).filter((f) => !keep.has(f));
+        for (const f of moved) renameSync(join(arch, f), join(dest, f));
+        ws.subsystems.push({ id: asOpt, path: pathOpt ?? "." });
+        out(`Moved ${moved.length} file(s) from ${ARCH_DIR_NAME}/ to ${subsystemArchDir(asOpt)}/`);
+      }
+      mkdirSync(arch, { recursive: true });
+      await saveWorkspace(root, ws);
+      const issues = validateWorkspace(root, ws);
+      out(`Created ${ARCH_DIR_NAME}/${WORKSPACE_FILE} (${ws.subsystems.length} subsystem(s)). Add subsystems with \`af workspace add <id> --path <dir>\`.`);
+      if (issues.errors.length) printIssues(issues);
+      return;
+    }
+    if (sub === "add") {
+      if (!workspace) return fail("Not a workspace. Create one with `af workspace init [name]`.");
+      const id = args[1];
+      if (!id || !pathOpt) return fail("Usage: af workspace add <id> --path <dir> [--src <dir>] [--language L] [--layer L] [--owners a,b] [--summary \"…\"]");
+      if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(id)) return fail(`"${id}" is not a valid subsystem id: lowercase letters, digits and dashes`);
+      if (getSubsystem(workspace, id)) return fail(`Subsystem "${id}" already exists`);
+      const path = relative(root, join(root, pathOpt)) || ".";
+      if (path.startsWith("..")) return fail(`--path must be inside the workspace (${root})`);
+      if (layerOpt && !workspace.layers?.includes(layerOpt))
+        return fail(`Layer "${layerOpt}" is not in the workspace layers${workspace.layers ? ` (${workspace.layers.join(", ")})` : ""}; add it to "layers" in ${ARCH_DIR_NAME}/${WORKSPACE_FILE} first`);
+      setArchDir(subsystemArchDir(id));
+      if (!(await createBlueprint(root, { name: id, base: path, src: srcOpt }))) return;
+      const entry: Subsystem = { id, path };
+      if (layerOpt) entry.layer = layerOpt;
+      if (ownersOpt) entry.owners = list(ownersOpt);
+      if (summaryOpt) entry.summary = summaryOpt;
+      workspace.subsystems.push(entry);
+      await saveWorkspace(root, workspace);
+      out(`Added subsystem ${id} (code in ${path}/). Work on it with --in ${id}, or from inside ${path}/.`);
+      return;
+    }
+    fail(`Unknown: af workspace ${sub}. Use init | add (or no subcommand to list the subsystems).`);
   },
 
   async scan() {
     const root = rootOpt ?? findRoot() ?? process.cwd();
-    const bp = existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    const bp = existsSync(archPath(root, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
     let lang = languageOpt ? findAdapter(languageOpt) : bp ? adapterFor(bp) : undefined;
     if (languageOpt && !lang) return fail(`Unknown language "${languageOpt}". Available: ${ADAPTERS.map((a) => a.id).join(", ")}`);
     if (!lang) {
@@ -414,7 +656,7 @@ const commands: Record<string, () => Promise<void>> = {
 
   async review() {
     const root = rootOpt ?? findRoot() ?? process.cwd();
-    const bp = existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    const bp = existsSync(archPath(root, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
     const sub = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
     const ids = args.slice(1).filter((a) => !a.startsWith("--"));
     const state = await loadReview(root);
@@ -493,7 +735,7 @@ const commands: Record<string, () => Promise<void>> = {
     if (sub === "report") {
       if (!state) return fail("No review yet. Run `af review` first.");
       const text = formatReport(state);
-      await Bun.write(join(root, ARCH_DIR, "REVIEW.md"), text);
+      await Bun.write(archPath(root, "REVIEW.md"), text);
       out(text.trimEnd());
       const c = counts(state);
       if (c.openSevere) exitCode = 1;
@@ -581,7 +823,7 @@ const commands: Record<string, () => Promise<void>> = {
       if (!state.scenarios.length) return fail("No scenarios yet. Run `af qa` and derive them with `af qa add`.");
       const p = await projectProgress(root, bp);
       const text = formatQaReport(state, bp.project.name, `${p.percent}% overall per \`af progress\`; run \`af verify --run\` for the automated result`);
-      await Bun.write(join(root, ARCH_DIR, "QA.md"), text);
+      await Bun.write(archPath(root, "QA.md"), text);
       out(text.trimEnd());
       if (qaCounts(state).failedSevere) exitCode = 1;
       return;
@@ -691,7 +933,7 @@ const commands: Record<string, () => Promise<void>> = {
     const targets = ids.map((id) => requireModule(bp, id));
     const drafts = targets.filter((m) => m.status !== "approved");
     if (drafts.length) return fail(`Not approved, nothing to reopen: ${drafts.map((m) => m.id).join(", ")}`);
-    const path = join(root, ARCH_DIR, "decisions.md");
+    const path = archPath(root, "decisions.md");
     const file = Bun.file(path);
     let text = (await file.exists()) ? await file.text() : "# Decision log\n";
     const names = targets.map((m) => m.id).join(", ");
@@ -804,11 +1046,11 @@ const commands: Record<string, () => Promise<void>> = {
       }
     }
     // after generation succeeded: the schema copy follows the skill's version; editors and Claude read it next to the blueprint
-    const schemaState = await writeIfChanged(join(root, ARCH_DIR, SCHEMA_FILE), await Bun.file(SCHEMA_PATH).text(), dry);
-    if (schemaState !== "unchanged") out(`- ${ARCH_DIR}/${SCHEMA_FILE}: ${schemaState}`);
+    const schemaState = await writeIfChanged(archPath(root, SCHEMA_FILE), await Bun.file(SCHEMA_PATH).text(), dry);
+    if (schemaState !== "unchanged") out(`- ${archDir()}/${SCHEMA_FILE}: ${schemaState}`);
     if (!bp.$schema && !dry) {
       await saveBlueprint(root, { $schema: `./${SCHEMA_FILE}`, ...bp });
-      out(`- ${ARCH_DIR}/${BLUEPRINT_FILE}: "$schema" added`);
+      out(`- ${archDir()}/${BLUEPRINT_FILE}: "$schema" added`);
     }
     if (dry) out("(dry run — nothing written)");
   },
@@ -857,26 +1099,16 @@ const commands: Record<string, () => Promise<void>> = {
     }
     // a status line runs in any directory: print nothing outside an architect-first project
     const root = rootOpt ?? findRoot();
-    if (!root || !existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE))) return;
+    if (!root || !existsSync(archPath(root, BLUEPRINT_FILE))) return;
     const p = await projectProgress(root, await loadBlueprint(root));
     out(`architect-first ${bar(p.percent, 100, 10)} ${p.percent}% · ${p.complete}/${p.modules} modules${p.openFindings ? ` · ${p.openFindings} open finding(s)` : ""}`);
   },
 
   async next() {
     const { root, bp } = await ctx();
-    const done = new Set<string>();
-    const stats = new Map<string, Awaited<ReturnType<typeof moduleStats>>>();
-    for (const m of bp.modules) {
-      const s = await moduleStats(root, bp, m);
-      stats.set(m.id, s);
-      if (s.state === "implemented" || s.state === "complete") done.add(m.id);
-    }
-    const ready = topoOrder(bp).filter(
-      (m) => !done.has(m.id) && stats.get(m.id)!.scaffolded && (m.dependsOn ?? []).every((d) => done.has(d)),
-    );
-    const unscaffolded = bp.modules.filter((m) => !stats.get(m.id)!.scaffolded).map((m) => m.id);
-    if (ready.length) for (const m of ready) out(`${m.id}  (${stats.get(m.id)!.stubs} stubs, ${stats.get(m.id)!.todos} test todos)`);
-    else out(done.size === bp.modules.length ? "All modules implemented." : "Nothing ready.");
+    const { ready, unscaffolded, allDone } = await readyModules(root, bp);
+    if (ready.length) for (const line of ready) out(line);
+    else out(allDone ? "All modules implemented." : "Nothing ready.");
     if (unscaffolded.length) out(`not scaffolded: ${unscaffolded.join(", ")}`);
   },
 
@@ -1092,7 +1324,7 @@ const commands: Record<string, () => Promise<void>> = {
   async libs() {
     const [sub, ...rest] = args;
     const root = rootOpt ?? findRoot();
-    const bp = root && existsSync(join(root, ARCH_DIR, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
+    const bp = root && existsSync(archPath(root, BLUEPRINT_FILE)) ? await loadBlueprint(root) : null;
     const lang = bp ? adapterFor(bp) : undefined;
     const registry = toRegistry(registryOpt) ?? (registryOpt ? undefined : lang?.registry);
     if (registryOpt && !registry) return fail(`Unknown --registry "${registryOpt}". Use one of: ${REGISTRIES.join(", ")}`);
@@ -1168,7 +1400,7 @@ const commands: Record<string, () => Promise<void>> = {
       for (const m of modules) if (!(m.packages ?? []).some((p) => normPkg(p) === normPkg(info.name))) (m.packages ??= []).push(info.name);
       await saveBlueprint(root, bp);
       out(`Recorded ${info.name} in blueprint.libraries${modules.length ? `; allowed in ${modules.map((m) => m.id).join(", ")}` : ""}.`);
-      out(`Log the choice (and the alternatives you rejected) in ${ARCH_DIR}/decisions.md.`);
+      out(`Log the choice (and the alternatives you rejected) in ${archDir()}/decisions.md.`);
       return;
     }
     if (sub === "audit" || sub === undefined) {
@@ -1226,8 +1458,8 @@ const commands: Record<string, () => Promise<void>> = {
       for (const f of bp.flows)
         md += `\n### ${f.id}: ${f.title}\n\n${f.steps.map((x, i) => `${i + 1}. ${x}`).join("\n")}\n\n**Modules:** ${f.modules.join(", ")}\n`;
     }
-    await Bun.write(join(root, ARCH_DIR, "ARCHITECTURE.md"), md.trimEnd() + "\n");
-    out(`Wrote ${ARCH_DIR}/ARCHITECTURE.md`);
+    await Bun.write(archPath(root, "ARCHITECTURE.md"), md.trimEnd() + "\n");
+    out(`Wrote ${archDir()}/ARCHITECTURE.md`);
   },
 };
 
@@ -1251,8 +1483,27 @@ if (!cmd || cmd === "help" || cmd === "--help" || !commands[cmd]) {
 }
 for (const p of await loadAdapters(rootOpt ?? findRoot() ?? process.cwd()))
   console.error(`Skipped language adapter ${p.file}: ${p.error}`);
+
+// a workspace: pick the subsystem (--in, or the one whose folder holds the current directory)
+const wsRoot = rootOpt ?? findRoot();
+let workspace: Workspace | null = wsRoot && isWorkspace(wsRoot) ? await loadWorkspace(wsRoot) : null;
+let subsystem: Subsystem | undefined;
+if (workspace) {
+  subsystem = inOpt ? getSubsystem(workspace, inOpt) : subsystemAt(wsRoot!, workspace, process.cwd());
+  if (inOpt && !subsystem) {
+    console.error(`Unknown subsystem "${inOpt}". Subsystems: ${workspace.subsystems.map((s) => s.id).join(", ") || "none yet"}`);
+    process.exit(1);
+  }
+  if (subsystem) setArchDir(subsystemArchDir(subsystem.id));
+} else if (inOpt) {
+  console.error(`--in needs a workspace (${ARCH_DIR_NAME}/${WORKSPACE_FILE}); create one with \`af workspace init\``);
+  process.exit(1);
+}
+const NO_SUBSYSTEM_NEEDED = new Set(["workspace", "languages", "libs", "scan", "init"]);
 try {
-  await commands[cmd]!();
+  if (workspace && !subsystem && workspaceCommands[cmd]) await workspaceCommands[cmd]!(wsRoot!);
+  else if (workspace && !subsystem && !NO_SUBSYSTEM_NEEDED.has(cmd)) fail(needSubsystem());
+  else await commands[cmd]!();
 } catch (e) {
   // an unfinished adapter (af languages new): say which member is missing, no stack trace
   if ((e as Error).name !== ADAPTER_TODO) throw e;

@@ -145,13 +145,27 @@ export type Blueprint = {
 };
 
 export const ARCH_DIR = ".architect";
+
+let archRel = ARCH_DIR;
+/**
+ * The architecture folder in use, relative to the project root: ".architect" for a single blueprint,
+ * ".architect/subsystems/<id>" for a subsystem of a workspace. Blueprint, decisions, requirements,
+ * review and QA files live here; source paths stay relative to the project root.
+ */
+export const archDir = () => archRel;
+export function setArchDir(rel: string) {
+  archRel = rel;
+}
+/** A path inside the architecture folder in use */
+export const archPath = (root: string, ...parts: string[]) => join(root, archRel, ...parts);
 export const BLUEPRINT_FILE = "blueprint.json";
 export const STUB_MARKER = "NOT_IMPLEMENTED:";
 
 export function findRoot(start = process.cwd()): string | null {
   let dir = resolve(start);
   while (true) {
-    if (existsSync(join(dir, ARCH_DIR, BLUEPRINT_FILE))) return dir;
+    // a single-blueprint project, or a workspace (its blueprints live in .architect/subsystems/<id>/)
+    if (existsSync(join(dir, ARCH_DIR, BLUEPRINT_FILE)) || existsSync(join(dir, ARCH_DIR, "workspace.json"))) return dir;
     const parent = dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -159,16 +173,16 @@ export function findRoot(start = process.cwd()): string | null {
 }
 
 export async function loadBlueprint(root: string): Promise<Blueprint> {
-  const file = Bun.file(join(root, ARCH_DIR, BLUEPRINT_FILE));
+  const file = Bun.file(archPath(root, BLUEPRINT_FILE));
   try {
     return (await file.json()) as Blueprint;
   } catch (e) {
-    throw new Error(`Cannot parse ${ARCH_DIR}/${BLUEPRINT_FILE}: ${(e as Error).message}`);
+    throw new Error(`Cannot parse ${archRel}/${BLUEPRINT_FILE}: ${(e as Error).message}`);
   }
 }
 
 export async function saveBlueprint(root: string, bp: Blueprint): Promise<void> {
-  await Bun.write(join(root, ARCH_DIR, BLUEPRINT_FILE), JSON.stringify(bp, null, 2) + "\n");
+  await Bun.write(archPath(root, BLUEPRINT_FILE), JSON.stringify(bp, null, 2) + "\n");
 }
 
 export const pascal = (id: string) =>
