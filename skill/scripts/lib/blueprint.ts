@@ -65,6 +65,8 @@ export type Module = {
   /** Set by `af approve`: date and hash of the contract as approved */
   approvedAt?: string;
   approvedHash?: string;
+  /** Runtime only, never saved: the workspace subsystem this module was loaded from (see Blueprint.externals) */
+  external?: string;
 };
 
 /** An approved third-party package, with the evidence it was chosen on (`af libs add` fills this in) */
@@ -142,6 +144,14 @@ export type Blueprint = {
   libraries?: Library[];
   /** End-to-end flows; `af scaffold` generates one pending end-to-end test per flow */
   flows?: Flow[];
+  /** Workspace subsystem: the modules other subsystems may depend on (as "<subsystem>:<module>") */
+  exports?: string[];
+  /** Workspace subsystem: the contract hash of each external module as of the last approve or `af sync` */
+  imports?: Record<string, { hash: string; synced: string }>;
+  /** Runtime only, never saved: modules of other subsystems this one references, loaded read-only */
+  externals?: Module[];
+  /** Runtime only, never saved: libraries every subsystem of the workspace may use */
+  sharedLibraries?: Library[];
 };
 
 export const ARCH_DIR = ".architect";
@@ -182,11 +192,15 @@ export async function loadBlueprint(root: string): Promise<Blueprint> {
 }
 
 export async function saveBlueprint(root: string, bp: Blueprint): Promise<void> {
-  await Bun.write(archPath(root, BLUEPRINT_FILE), JSON.stringify(bp, null, 2) + "\n");
+  const { externals: _e, sharedLibraries: _s, ...own } = bp;
+  await Bun.write(archPath(root, BLUEPRINT_FILE), JSON.stringify(own, null, 2) + "\n");
 }
 
+/** The module name without its subsystem: "imaging:canvas" → "canvas" (generated names match the provider's) */
+export const localId = (id: string) => id.replace(/^[^:]*:/, "");
+
 export const pascal = (id: string) =>
-  id
+  localId(id)
     .split(/[-_/]/)
     .filter(Boolean)
     .map((p) => p[0]!.toUpperCase() + p.slice(1))
@@ -197,7 +211,7 @@ export const camel = (id: string) => {
   return p[0]!.toLowerCase() + p.slice(1);
 };
 
-export const snake = (id: string) => id.replace(/-/g, "_");
+export const snake = (id: string) => localId(id).replace(/-/g, "_");
 /** camelCase / PascalCase / kebab-case → snake_case */
 export const toSnake = (s: string) => s.replace(/-/g, "_").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
 
@@ -205,7 +219,10 @@ export const moduleDirName = (cfg: Config, id: string) => (cfg.moduleDirCase ===
 export const modulePath = (bp: Blueprint, m: Module) => m.path ?? join(bp.config.srcRoot, moduleDirName(bp.config, m.id));
 export const kindOf = (m: Module): ModuleKind => m.kind ?? "service";
 export const hasApi = (m: Module) => (m.api?.length ?? 0) > 0;
-export const getModule = (bp: Blueprint, id: string) => bp.modules.find((m) => m.id === id);
+/** A module of this blueprint, or a module of another subsystem it references ("<subsystem>:<module>") */
+export const getModule = (bp: Blueprint, id: string) => bp.modules.find((m) => m.id === id) ?? bp.externals?.find((m) => m.id === id);
+/** A reference to another workspace subsystem's module: "<subsystem>:<module>" */
+export const isExternalRef = (id: string) => id.includes(":");
 
 /**
  * Hash of everything other modules and tests rely on. Changes after approval mean the
@@ -253,6 +270,8 @@ export function injectedDeps(bp: Blueprint, m: Module): Module[] {
 }
 
 export type CompositionSlot = {
+  /** Built by another subsystem's composition root and passed in, not instantiated here */
+  external?: boolean;
   /** container key / variable name */
   key: string;
   /** module that gets instantiated */
@@ -276,6 +295,16 @@ export function compositionPlan(bp: Blueprint, root: Module): { slots: Compositi
   const resolve = (id: string, chain: string[]): CompositionSlot | undefined => {
     const dm = getModule(bp, id);
     if (!dm) return;
+    if (dm.external) {
+      // another subsystem builds it; this composition root receives it
+      const key = camel(dm.id);
+      if (!done.has(key)) {
+        const slot: CompositionSlot = { key, module: dm, deps: [], external: true };
+        done.set(key, slot);
+        slots.push(slot);
+      }
+      return done.get(key);
+    }
     let target = dm;
     let port: Module | undefined;
     if (kindOf(dm) === "port") {
@@ -316,7 +345,7 @@ export function compositionPlan(bp: Blueprint, root: Module): { slots: Compositi
     resolve(d, []);
   }
   for (const s of slots)
-    if (!(root.dependsOn ?? []).includes(s.module.id))
+    if (!s.external && !(root.dependsOn ?? []).includes(s.module.id))
       errors.push(`[${root.id}] instantiates [${s.module.id}] but does not list it in dependsOn`);
   return { slots, errors };
 }
@@ -324,7 +353,7 @@ export function compositionPlan(bp: Blueprint, root: Module): { slots: Compositi
 /** Exported names (types, errors, Api/Deps/Events interfaces) → owning module id */
 export function nameOwners(bp: Blueprint): Map<string, string> {
   const owners = new Map<string, string>();
-  for (const m of bp.modules) for (const n of exportedNames(m)) if (!owners.has(n)) owners.set(n, m.id);
+  for (const m of [...bp.modules, ...(bp.externals ?? [])]) for (const n of exportedNames(m)) if (!owners.has(n)) owners.set(n, m.id);
   return owners;
 }
 
@@ -392,6 +421,11 @@ export function validateStructure(bp: Blueprint): Issues {
 
   const globalNames = new Map<string, string>();
   const eventNames = new Map<string, string>();
+  const externalNames = new Set((bp.externals ?? []).flatMap(exportedNames));
+  for (const e of bp.exports ?? []) {
+    if (isExternalRef(e)) err(`exports: "${e}" belongs to another subsystem; export only this subsystem's own modules`);
+    else if (!ids.has(e)) err(`exports: unknown module "${e}"`);
+  }
   for (const m of bp.modules) {
     const at = `[${m.id}]`;
     if (!cfg.layers?.includes(m.layer)) err(`${at} unknown layer "${m.layer}" (layers: ${cfg.layers?.join(", ")})`);
@@ -414,7 +448,7 @@ export function validateStructure(bp: Blueprint): Issues {
       if (!a.doc?.trim()) warn(`${at} api "${a.name}" has no doc`);
       if (!a.behaviors?.length) warn(`${at} api "${a.name}" has no behaviors (no tests will be generated)`);
       for (const t of a.throws ?? [])
-        if (!(m.errors ?? []).some((e) => e.name === t) && !globalNames.has(t) && t !== "Error")
+        if (!(m.errors ?? []).some((e) => e.name === t) && !globalNames.has(t) && !externalNames.has(t) && t !== "Error")
           warn(`${at} api "${a.name}" throws unknown error "${t}"`);
     }
     for (const e of m.events ?? []) {
@@ -432,9 +466,11 @@ export function validateStructure(bp: Blueprint): Issues {
       if (d === m.id) err(`${at} depends on itself`);
       const dm = getModule(bp, d);
       if (!dm) {
-        err(`${at} depends on unknown module "${d}"`);
+        // references to other subsystems are reported by the workspace loader, with the reason
+        if (!isExternalRef(d)) err(`${at} depends on unknown module "${d}"`);
         continue;
       }
+      if (dm.external) continue; // layers between subsystems are the workspace's layers
       const li = cfg.layers.indexOf(m.layer);
       const di = cfg.layers.indexOf(dm.layer);
       if (li >= 0 && di >= 0) {
@@ -460,7 +496,7 @@ export function validateStructure(bp: Blueprint): Issues {
       seen.add(key);
       const from = getModule(bp, s.from);
       if (!from) {
-        err(`${at} subscribes to "${s.event}" from unknown module "${s.from}"`);
+        if (!isExternalRef(s.from)) err(`${at} subscribes to "${s.event}" from unknown module "${s.from}"`);
         continue;
       }
       if (!(from.events ?? []).some((e) => e.name === s.event)) {
@@ -510,6 +546,7 @@ export function validateStructure(bp: Blueprint): Issues {
     if (!l.purpose?.trim()) err(`libraries: "${l.name}" needs a purpose`);
     if (!l.checked) warn(`libraries: "${l.name}" has no evidence (run \`af libs add ${l.name}\` to record stars, last release, license)`);
   }
+  for (const l of bp.sharedLibraries ?? []) if (!libs.has(normPkg(l.name))) libs.set(normPkg(l.name), l);
   for (const m of bp.modules)
     for (const p of m.packages ?? [])
       if (!libs.has(normPkg(p))) err(`[${m.id}] uses package "${p}", which is not in blueprint.libraries (research it, then \`af libs add ${p}\`)`);
@@ -575,6 +612,7 @@ function validateInjection(bp: Blueprint, m: Module, err: (s: string) => void, w
   for (const [d, names] of Object.entries(m.uses ?? {})) {
     const dm = getModule(bp, d);
     if (!deps.includes(d) || !dm) {
+      if (!dm && isExternalRef(d) && deps.includes(d)) continue; // reported by the workspace loader
       err(`${at} uses["${d}"] but [${d}] is not in dependsOn`);
       continue;
     }
@@ -625,7 +663,7 @@ export function topoOrder(bp: Blueprint): Module[] {
     seen.add(m.id);
     for (const d of m.dependsOn ?? []) {
       const dm = getModule(bp, d);
-      if (dm) visit(dm);
+      if (dm && !dm.external) visit(dm);
     }
     out.push(m);
   };

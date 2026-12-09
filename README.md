@@ -657,7 +657,38 @@ $ af verify
 1/2 subsystem(s) pass; details: af verify --in <subsystem>
 ```
 
-Dependencies between subsystems (`"imaging:canvas"`, through published contracts) are the next step and not available yet.
+**Using another subsystem's modules.** A subsystem lists the modules others may use in `"exports"`. A module elsewhere depends on one as `"<subsystem>:<module>"`:
+
+```jsonc
+// .architect/subsystems/imaging/blueprint.json
+"exports": ["task", "todo-list"],
+
+// .architect/subsystems/filters/blueprint.json
+{ "id": "report", "dependsOn": ["imaging:todo-list", "imaging:task"], "uses": { "imaging:todo-list": ["list"] }, … }
+```
+
+- The generated contract imports `TodoListApi` and `Task` from imaging's contract files, and `af context report` shows their signatures inline, as for any dependency.
+- Tests use imaging's generated fakes (`fakeTodoList`).
+- A subsystem never builds another subsystem's services. Its composition root receives them instead: `composeFiltersApp(external: { todoList }, overrides)`. Whoever starts the program wires the subsystems together, in a few lines in an entry point: `const imaging = composeApp(); const filters = composeFiltersApp({ todoList: imaging.todoList });`.
+- Only exported modules can be used, only from the same or a lower workspace layer, and cycles between subsystems are errors.
+
+**When a contract another subsystem uses changes.** `af approve` records the contract of every module a subsystem uses from elsewhere (`"imports"` in its blueprint, like a lockfile). If imaging later changes `todo-list`, `af verify` for filters fails until someone has looked at the change and adapted:
+
+```
+$ af verify --in filters
+Imports (other subsystems' contracts):
+  ✓ imaging:task (synced 2026-12-09)
+  ✗ imaging:todo-list: its contract changed since filters synced it (2026-12-09); review the change, adapt, then `af sync`
+```
+
+`af sync` records the new contract. Before changing an exported module, `af impact imaging:todo-list` lists who uses it and how (`filters:report  uses list`), and `af approve` names the users of an exported module it approves.
+
+**More.**
+- `af libs add <pkg> --purpose "…"` at the root records a library every subsystem may use; `libraryPolicy` in `workspace.json` applies to every subsystem without its own.
+- `af workspace split <from> <to> --modules a,b` moves modules to another subsystem. It rewrites every reference across the workspace, adds the exports that are now needed, and logs the move in both `decisions.md` files. The code stays where it is: the moved modules keep their folder as `path`.
+- `.architect/workspace.schema.json` describes every field of `workspace.json`.
+
+**Not supported yet:** references between Rust subsystems (each is its own crate), references between subsystems in different languages, and generating the top-level wiring of all subsystems.
 
 ---
 

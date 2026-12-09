@@ -73,7 +73,12 @@ import {
   type Workspace,
   SUBSYSTEMS_DIR,
   WORKSPACE_FILE,
+  attachExternals,
+  splitSubsystem,
+  consumersOf,
   getSubsystem,
+  subsystemCycles,
+  subsystemEdges,
   isWorkspace,
   loadWorkspace,
   saveWorkspace,
@@ -166,6 +171,13 @@ const HELP = `architect-first (af)
                               (its files move to .architect/subsystems/<id>/)
   workspace add <id> --path <dir> [--src <dir>] [--language L] [--layer L] [--owners a,b] [--summary "…"]
                               add a subsystem whose code lives in <dir>
+  workspace split <from> <to> --modules a,b
+                              move modules to another subsystem; references are rewritten to "<to>:<module>",
+                              exports added where needed, code stays in place
+  sync                        record the current contracts of other subsystems' modules this one uses
+                              (after reviewing a change that af verify reported)
+  impact <subsystem>:<module> the modules in other subsystems that use an exported module, and how
+  A module uses another subsystem's exported module as "<subsystem>:<module>" in dependsOn/uses.
   In a workspace, commands work on one subsystem: --in <id>, or the subsystem whose folder holds the
   current directory. At the root, status, progress, graph, validate, verify and next cover every subsystem.
 
@@ -221,8 +233,13 @@ async function ctx(): Promise<{ root: string; bp: Blueprint }> {
     console.error(`No ${archDir()}/${BLUEPRINT_FILE} found. Run \`af init\` first.`);
     process.exit(1);
   }
-  return { root, bp: await loadBlueprint(root) };
+  const bp = await loadBlueprint(root);
+  if (workspace && subsystem) externalErrors = await attachExternals(root, workspace, subsystem.id, bp);
+  return { root, bp };
 }
+
+/** References to other subsystems that can't be used (set by ctx); validate and verify report them as errors */
+let externalErrors: string[] = [];
 
 function requireModule(bp: Blueprint, id: string | undefined): Module {
   const m = id ? getModule(bp, id) : undefined;
@@ -458,7 +475,9 @@ async function eachSubsystem<T>(root: string, fn: (s: Subsystem, bp: Blueprint) 
   for (const s of subsystemOrder(workspace!)) {
     setArchDir(subsystemArchDir(s.id));
     if (!existsSync(archPath(root, BLUEPRINT_FILE))) continue;
-    results.push({ s, result: await fn(s, await loadBlueprint(root)) });
+    const bp = await loadBlueprint(root);
+    externalErrors = await attachExternals(root, workspace!, s.id, bp);
+    results.push({ s, result: await fn(s, bp) });
   }
   setArchDir(ARCH_DIR_NAME);
   return results;
@@ -522,7 +541,14 @@ const workspaceCommands: Record<string, (root: string) => Promise<void>> = {
     printIssues(own);
     let errors = own.errors.length;
     let warnings = own.warnings.length;
-    for (const { s, result: issues } of await eachSubsystem(root, async (_s, bp) => validate(bp))) {
+    const cycles = subsystemCycles(await subsystemEdges(root, ws));
+    for (const c of cycles) out(`  ✗ subsystem cycle: ${c.join(" → ")}`);
+    errors += cycles.length;
+    for (const { s, result: issues } of await eachSubsystem(root, async (_s, bp) => {
+      const v = validate(bp);
+      v.errors.unshift(...externalErrors);
+      return v;
+    })) {
       if (!issues.errors.length && !issues.warnings.length) continue;
       out(`\n${s.id}:`);
       printIssues(issues);
@@ -572,6 +598,42 @@ const commands: Record<string, () => Promise<void>> = {
     await createBlueprint(root, { name: args[0] ?? root.split("/").pop() ?? "project", base: "." });
   },
 
+  async sync() {
+    const { root, bp } = await ctx();
+    if (!workspace) return fail("af sync is for workspaces: it records the contracts of other subsystems' modules this one uses.");
+    const today = new Date().toISOString().slice(0, 10);
+    const before = bp.imports ?? {};
+    const after: NonNullable<Blueprint["imports"]> = {};
+    const lines: string[] = [];
+    for (const x of bp.externals ?? []) {
+      const old = before[x.id];
+      after[x.id] = old && old.hash === x.approvedHash ? old : { hash: x.approvedHash!, synced: today };
+      if (!old) lines.push(`+ ${x.id}`);
+      else if (old.hash !== x.approvedHash) lines.push(`~ ${x.id} (changed since ${old.synced})`);
+    }
+    for (const id of Object.keys(before)) if (!after[id]) lines.push(`- ${id} (no longer referenced)`);
+    if (!lines.length) return out("Imports already up to date.");
+    if (Object.keys(after).length) bp.imports = after;
+    else delete bp.imports;
+    await saveBlueprint(root, bp);
+    for (const l of lines) out(l);
+    out(`Synced ${lines.length} import(s). Record why in ${archDir()}/decisions.md if a contract change affected this subsystem.`);
+  },
+
+  async impact() {
+    const ref = args[0];
+    if (!workspace) return fail("af impact is for workspaces: it lists the subsystems using an exported module.");
+    if (!ref?.includes(":")) return fail("Usage: af impact <subsystem>:<module>");
+    const root = wsRoot!;
+    const users = await consumersOf(root, workspace, ref);
+    if (!users.length) return out(`Nothing uses ${ref}.`);
+    out(`${ref} is used by ${users.length} module(s) in ${new Set(users.map((u) => u.subsystem)).size} subsystem(s):`);
+    for (const u of users) {
+      const owners = getSubsystem(workspace, u.subsystem)?.owners;
+      out(`  ${u.subsystem}:${u.module}  ${u.how.join("; ")}${owners?.length ? `  (owners: ${owners.join(", ")})` : ""}`);
+    }
+  },
+
   async workspace() {
     const root = rootOpt ?? findRoot() ?? process.cwd();
     const sub = args[0];
@@ -595,12 +657,12 @@ const commands: Record<string, () => Promise<void>> = {
     if (sub === "init") {
       if (workspace) return fail(`${ARCH_DIR_NAME}/${WORKSPACE_FILE} already exists`);
       const name = args[1] && !args[1].startsWith("--") ? args[1] : (root.split("/").pop() ?? "workspace");
-      const ws: Workspace = { version: 1, name, subsystems: [] };
+      const ws: Workspace = { $schema: "./workspace.schema.json", version: 1, name, subsystems: [] };
       const arch = join(root, ARCH_DIR_NAME);
       if (existsSync(join(arch, BLUEPRINT_FILE))) {
         // the existing blueprint becomes the first subsystem; its architecture files move with it
         if (!asOpt) return fail(`${ARCH_DIR_NAME}/${BLUEPRINT_FILE} exists: pass --as <id> to make it the first subsystem`);
-        const keep = new Set(["languages", SUBSYSTEMS_DIR, WORKSPACE_FILE]);
+        const keep = new Set(["languages", SUBSYSTEMS_DIR, WORKSPACE_FILE, "workspace.schema.json"]);
         const dest = join(root, subsystemArchDir(asOpt));
         mkdirSync(dest, { recursive: true });
         const moved = readdirSync(arch).filter((f) => !keep.has(f));
@@ -609,6 +671,7 @@ const commands: Record<string, () => Promise<void>> = {
         out(`Moved ${moved.length} file(s) from ${ARCH_DIR_NAME}/ to ${subsystemArchDir(asOpt)}/`);
       }
       mkdirSync(arch, { recursive: true });
+      await Bun.write(join(arch, "workspace.schema.json"), Bun.file(join(import.meta.dir, "..", "templates", "workspace.schema.json")));
       await saveWorkspace(root, ws);
       const issues = validateWorkspace(root, ws);
       out(`Created ${ARCH_DIR_NAME}/${WORKSPACE_FILE} (${ws.subsystems.length} subsystem(s)). Add subsystems with \`af workspace add <id> --path <dir>\`.`);
@@ -636,7 +699,18 @@ const commands: Record<string, () => Promise<void>> = {
       out(`Added subsystem ${id} (code in ${path}/). Work on it with --in ${id}, or from inside ${path}/.`);
       return;
     }
-    fail(`Unknown: af workspace ${sub}. Use init | add (or no subcommand to list the subsystems).`);
+    if (sub === "split") {
+      if (!workspace) return fail("Not a workspace. Create one with `af workspace init [name]`.");
+      const [, fromId, toId] = args.filter((a) => !a.startsWith("--"));
+      const ids = list(modulesOpt);
+      if (!fromId || !toId || !ids.length) return fail("Usage: af workspace split <from> <to> --modules a,b   (create <to> first with af workspace add)");
+      const { lines, errors } = await splitSubsystem(root, workspace, fromId, toId, ids);
+      if (errors.length) return fail(errors.join("\n"));
+      for (const l of lines) out(l);
+      out(`Logged the move in both decisions.md files (fill in why). Next: af validate at the root, then af approve --in ${toId} (records the new imports) and af scaffold for each subsystem.`);
+      return;
+    }
+    fail(`Unknown: af workspace ${sub}. Use init | add | split (or no subcommand to list the subsystems).`);
   },
 
   async scan() {
@@ -890,6 +964,7 @@ const commands: Record<string, () => Promise<void>> = {
   async validate() {
     const { bp } = await ctx();
     const issues = validate(bp);
+    issues.errors.unshift(...externalErrors);
     printIssues(issues);
     out(`${issues.errors.length} error(s), ${issues.warnings.length} warning(s), ${bp.modules.length} module(s)`);
     if (issues.errors.length) exitCode = 1;
@@ -914,16 +989,32 @@ const commands: Record<string, () => Promise<void>> = {
     const baselined = bp.modules.filter((m) => m.status === "approved" && !m.approvedHash);
     for (const m of baselined) m.approvedHash = contractHash(m);
     const issues = validate(bp);
+    issues.errors.unshift(...externalErrors);
     if (issues.errors.length) {
       printIssues(issues, true);
       return fail("Not approved: fix blueprint errors first");
     }
-    if (!targets.length && !baselined.length) return out(ids.length ? `Already approved: ${ids.join(", ")}` : "No draft modules to approve.");
+    // the contracts of other subsystems' modules, as they are now; verify flags later changes
+    const synced: string[] = [];
+    for (const x of bp.externals ?? []) {
+      if (bp.imports?.[x.id]) continue;
+      bp.imports = { ...bp.imports, [x.id]: { hash: x.approvedHash!, synced: today } };
+      synced.push(x.id);
+    }
+    if (!targets.length && !baselined.length && !synced.length) return out(ids.length ? `Already approved: ${ids.join(", ")}` : "No draft modules to approve.");
     await saveBlueprint(root, bp);
     if (targets.length) out(`Approved: ${targets.map((m) => m.id).join(", ")}`);
     const skipped = requested.filter((m) => !targets.includes(m));
     if (skipped.length) out(`Already approved: ${skipped.map((m) => m.id).join(", ")}`);
     if (baselined.length) out(`Recorded the approved contract hash of ${baselined.length} module(s) approved earlier.`);
+    if (synced.length) out(`Recorded the current contract of ${synced.join(", ")} (imports).`);
+    if (workspace && subsystem) {
+      const owners = subsystem.owners?.length ? ` (owners: ${subsystem.owners.join(", ")})` : "";
+      for (const m of targets.filter((t) => bp.exports?.includes(t.id))) {
+        const users = await consumersOf(root, workspace, `${subsystem.id}:${m.id}`);
+        out(`[${m.id}] is exported${owners}; ${users.length ? `used by ${users.map((u) => `${u.subsystem}:${u.module}`).join(", ")}` : "no other subsystem uses it yet"}.`);
+      }
+    }
   },
 
   async reopen() {
@@ -1184,8 +1275,9 @@ const commands: Record<string, () => Promise<void>> = {
         for (const a of apiOf(bp, d)) if (!used || used.includes(a.name)) out(`  ${a.name}: ${a.signature}${a.doc ? `  // ${a.doc}` : ""}`);
       }
     }
-    if (bp.libraries) {
-      const allowed = (m.packages ?? []).map((p) => bp.libraries!.find((l) => normPkg(l.name) === normPkg(p))!).filter(Boolean);
+    if (bp.libraries || bp.sharedLibraries?.length) {
+      const known = [...(bp.libraries ?? []), ...(bp.sharedLibraries ?? [])];
+      const allowed = (m.packages ?? []).map((p) => known.find((l) => normPkg(l.name) === normPkg(p))!).filter(Boolean);
       out(`\n## Third-party packages you may import`);
       if (!allowed.length) out(`- none. Need one? STOP and ask: it's an architecture decision (research phase).`);
       for (const l of allowed) out(`- ${l.name}${l.version ? `@${l.version}` : ""}: ${l.purpose}`);
@@ -1206,9 +1298,21 @@ const commands: Record<string, () => Promise<void>> = {
     let failed = false;
     out("Blueprint:");
     const issues = validate(bp);
+    issues.errors.unshift(...externalErrors);
     printIssues(issues, true);
     out(`  ${issues.errors.length ? "✗" : "✓"} ${issues.errors.length} error(s), ${issues.warnings.length} warning(s)`);
     if (issues.errors.length) failed = true;
+    if (bp.externals?.length) {
+      out("Imports (other subsystems' contracts):");
+      for (const x of bp.externals) {
+        const rec = bp.imports?.[x.id];
+        if (!rec) out(`  ! ${x.id}: not recorded yet; \`af approve\` or \`af sync\` records its contract`);
+        else if (rec.hash !== x.approvedHash) {
+          out(`  ✗ ${x.id}: its contract changed since ${subsystem?.id ?? "this subsystem"} synced it (${rec.synced}); review the change, adapt, then \`af sync\``);
+          failed = true;
+        } else out(`  ✓ ${x.id} (synced ${rec.synced})`);
+      }
+    }
     for (const m of bp.modules) {
       if (m.status === "approved" && m.approvedHash && m.approvedHash !== contractHash(m))
         out(`  ! [${m.id}] contract changed since approval${m.approvedAt ? ` (${m.approvedAt})` : ""}; \`af reopen ${m.id} --reason "…"\`, then approve`);
@@ -1235,7 +1339,7 @@ const commands: Record<string, () => Promise<void>> = {
     else failed = true;
 
     out("Boundaries:");
-    if (!bp.libraries) out("  (blueprint has no \"libraries\" list, so third-party imports are not checked)");
+    if (!bp.libraries && !bp.sharedLibraries?.length) out("  (blueprint has no \"libraries\" list, so third-party imports are not checked)");
     const { violations, orphans } = await boundaryCheck(root, bp);
     for (const v of violations) out(`  ✗ ${v.file}: ${v.message}  (${v.spec})`);
     for (const o of orphans) out(`  ! ${o}: not inside any module`);
@@ -1328,13 +1432,13 @@ const commands: Record<string, () => Promise<void>> = {
     const lang = bp ? adapterFor(bp) : undefined;
     const registry = toRegistry(registryOpt) ?? (registryOpt ? undefined : lang?.registry);
     if (registryOpt && !registry) return fail(`Unknown --registry "${registryOpt}". Use one of: ${REGISTRIES.join(", ")}`);
-    if (!registry && !(sub === "add" && bp && lang))
+    if (!registry && !(sub === "add" && ((bp && lang) || (workspace && !subsystem))))
       return fail(
         lang
           ? `af libs can't look up ${lang.id} packages (deps.dev covers ${REGISTRIES.join(", ")}). Research them by hand, put the evidence in research.md, and record them with \`af libs add <pkg> --purpose "…"\`.`
           : `Pass --registry <${REGISTRIES.join("|")}> (or run inside a project with a blueprint)`,
       );
-    const policy = bp?.config.libraryPolicy ?? {};
+    const policy = bp?.config.libraryPolicy ?? workspace?.libraryPolicy ?? {};
     const show = (infos: Awaited<ReturnType<typeof packageInfo>>[]) => {
       for (const p of infos) out(formatRow(p, judge(p, policy)));
     };
@@ -1369,7 +1473,36 @@ const commands: Record<string, () => Promise<void>> = {
       show(await Promise.all(rest.map((n) => packageInfo(registry!, n))));
       return;
     }
-    if (!bp || !root) return fail(`\`af libs ${sub ?? ""}\` needs a project blueprint`);
+    if (workspace && !subsystem && sub === "add") {
+      // at the workspace root: a library every subsystem may use
+      const name = rest[0];
+      if (!name || !purposeOpt) return fail('Usage: af libs add <pkg> --purpose "…" --registry <registry>   (at the workspace root: shared by every subsystem)');
+      const info = registry ? await packageInfo(registry, name) : null;
+      if (info) {
+        const verdict = judge(info, policy);
+        out(formatRow(info, verdict));
+        if (verdict.level === "reject" && !args.includes("--force")) return fail("Not added: the package fails the library policy (pass --force to override, and log why in decisions.md)");
+      } else out(`No registry given: recording ${name} without evidence. Put the evidence in research.md.`);
+      const entry = {
+        name: info?.name ?? name,
+        purpose: purposeOpt,
+        version: info?.version,
+        repository: info?.repository,
+        stars: info?.project?.stars,
+        scorecard: info?.project?.scorecard,
+        lastRelease: info?.lastRelease?.slice(0, 10),
+        license: info?.license ?? info?.project?.license,
+        checked: info ? new Date().toISOString().slice(0, 10) : undefined,
+      };
+      const libs = (workspace.libraries ??= []);
+      const i = libs.findIndex((l) => normPkg(l.name) === normPkg(name));
+      if (i >= 0) libs[i] = { ...libs[i], ...entry };
+      else libs.push(entry);
+      await saveWorkspace(rootOpt ?? findRoot()!, workspace);
+      out(`Recorded ${entry.name} in ${ARCH_DIR_NAME}/${WORKSPACE_FILE} libraries: every subsystem may list it in a module's packages.`);
+      return;
+    }
+    if (!bp || !root) return fail(`\`af libs ${sub ?? ""}\` needs a project blueprint${workspace && !subsystem ? " (in a workspace: --in <subsystem>, or add a shared library at the root with af libs add)" : ""}`);
     if (sub === "add") {
       const name = rest[0];
       if (!name || !purposeOpt) return fail('Usage: af libs add <pkg> --purpose "…" [--modules a,b] [--force]');
@@ -1499,7 +1632,7 @@ if (workspace) {
   console.error(`--in needs a workspace (${ARCH_DIR_NAME}/${WORKSPACE_FILE}); create one with \`af workspace init\``);
   process.exit(1);
 }
-const NO_SUBSYSTEM_NEEDED = new Set(["workspace", "languages", "libs", "scan", "init"]);
+const NO_SUBSYSTEM_NEEDED = new Set(["workspace", "languages", "libs", "scan", "init", "impact"]);
 try {
   if (workspace && !subsystem && workspaceCommands[cmd]) await workspaceCommands[cmd]!(wsRoot!);
   else if (workspace && !subsystem && !NO_SUBSYSTEM_NEEDED.has(cmd)) fail(needSubsystem());

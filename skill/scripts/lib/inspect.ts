@@ -1,6 +1,6 @@
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { existsSync } from "node:fs";
-import { type Blueprint, type Module, STUB_MARKER, apiOf, kindOf, modulePath, normPkg, pascal, testGroups } from "./blueprint";
+import { type Blueprint, type Module, STUB_MARKER, apiOf, compositionPlan, kindOf, modulePath, normPkg, pascal, testGroups } from "./blueprint";
 import { adapterFor } from "./languages";
 import { moduleFiles } from "./project";
 import { counts, loadReview } from "./review";
@@ -37,7 +37,7 @@ export function moduleDirs(bp: Blueprint, m: Module): string[] {
 
 /** Resolves a file to the module owning it: the deepest module directory containing it */
 export function ownerResolver(root: string, bp: Blueprint) {
-  const dirs = bp.modules
+  const dirs = [...bp.modules, ...(bp.externals ?? [])]
     .flatMap((m) => moduleDirs(bp, m).map((d) => ({ m, abs: resolve(root, d) })))
     .sort((a, b) => b.abs.length - a.abs.length);
   return (abs: string) => dirs.find((d) => abs === d.abs || abs.startsWith(d.abs + sep))?.m;
@@ -254,7 +254,10 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
   const entryPoints = entryPointMatchers(bp);
   const implBase = base(lang.fileNames.impl);
   // when the manifest is known, roots it doesn't declare are primitives/local names (or won't compile)
-  const declared = bp.libraries ? ((await lang.declaredPackages?.(root)) ?? null) : null;
+  // the subsystem's own libraries plus the workspace's shared ones
+  const allLibs = [...(bp.libraries ?? []), ...(bp.sharedLibraries ?? [])];
+  const hasLibs = !!bp.libraries || allLibs.length > 0;
+  const declared = hasLibs ? ((await lang.declaredPackages?.(root)) ?? null) : null;
   const layerIdx = (m: Module) => bp.config.layers.indexOf(m.layer);
 
   const testRoot = lang.testDir?.(bp.config.srcRoot) ?? bp.config.srcRoot;
@@ -277,7 +280,7 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
       const target = lang.resolveImport ? lang.resolveImport(spec, file, root, bp) : resolveEs(spec, file);
       if (!target) {
         // third-party package: only modules that declare it may import it (tests are exempt)
-        const pkg = bp.libraries ? lang.packageOf(spec) : null;
+        const pkg = hasLibs ? lang.packageOf(spec) : null;
         if (pkg && declared && !declared.has(normPkg(pkg))) continue;
         const provides = (lib: string) => (lang.providesImport ? lang.providesImport(lib, spec) : normPkg(lib) === normPkg(pkg!));
         if (pkg && !isTest && !(self.packages ?? []).some(provides))
@@ -285,14 +288,16 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
             file: relFile,
             spec,
             message: `[${self.id}] imports package "${pkg}" but does not list it in packages${
-              (bp.libraries ?? []).some((l) => provides(l.name)) ? "" : " (and it is not an approved library; research it first)"
+              allLibs.some((l) => provides(l.name)) ? "" : " (and it is not an approved library; research it first)"
             }`,
           });
         continue;
       }
       const other = ownerOf(target);
       if (!other || other.id === self.id) continue;
-      if (!(self.dependsOn ?? []).includes(other.id)) {
+      // a composition root also receives services built by other subsystems (its external inputs)
+      const receives = kindOf(self) === "composition" && other.external && compositionPlan(bp, self).slots.some((x) => x.external && x.module.id === other.id);
+      if (!(self.dependsOn ?? []).includes(other.id) && !receives) {
         // Tests may use the public surface of any module in the same or a lower layer (e.g. a real
         // domain value to back a fake); production code only its declared dependencies.
         if (!isTest) {

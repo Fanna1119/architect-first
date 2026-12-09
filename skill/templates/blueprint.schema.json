@@ -61,6 +61,35 @@
       "items": {
         "$ref": "#/$defs/flow"
       }
+    },
+    "exports": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Workspace subsystem: the modules other subsystems may depend on, as \"<this subsystem>:<module>\"."
+    },
+    "imports": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hash",
+          "synced"
+        ],
+        "properties": {
+          "hash": {
+            "type": "string",
+            "description": "Contract hash of the other subsystem's module when it was recorded."
+          },
+          "synced": {
+            "type": "string",
+            "description": "Date it was recorded (af approve or af sync)."
+          }
+        }
+      },
+      "description": "Workspace subsystem: written by af approve and af sync. The contract of each module from another subsystem as last reviewed; af verify fails when it changes."
     }
   },
   "$defs": {
@@ -74,8 +103,8 @@
     },
     "moduleRef": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]*$",
-      "description": "Id of another module."
+      "pattern": "^([a-z][a-z0-9-]*:)?[a-z][a-z0-9-]*$",
+      "description": "Id of another module; in a workspace, \"<subsystem>:<module>\" for a module another subsystem exports."
     },
     "config": {
       "type": "object",

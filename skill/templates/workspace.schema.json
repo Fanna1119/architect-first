@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "architect-first workspace",
+  "description": "A large codebase split into subsystems. Each subsystem has its own blueprint in .architect/subsystems/<id>/blueprint.json; this file lists them.",
+  "type": "object",
+  "required": ["version", "name", "subsystems"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string", "description": "Path to this schema, for editors." },
+    "version": { "const": 1, "description": "Format version." },
+    "name": { "type": "string", "description": "Name of the workspace." },
+    "layers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Order between subsystems, lowest first. A subsystem may only use modules of subsystems in the same or a lower layer."
+    },
+    "subsystems": {
+      "type": "array",
+      "description": "The subsystems. Add them with `af workspace add <id> --path <dir>`.",
+      "items": {
+        "type": "object",
+        "required": ["id", "path"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "description": "Subsystem id, kebab-case. Other subsystems refer to its modules as \"<id>:<module>\"." },
+          "path": { "type": "string", "description": "Repository-relative folder holding the subsystem's code. af picks this subsystem when run inside it." },
+          "layer": { "type": "string", "description": "One of the workspace layers." },
+          "owners": { "type": "array", "items": { "type": "string" }, "description": "Teams or people who approve this subsystem's contracts (informational; enforce with CODEOWNERS on .architect/subsystems/<id>/)." },
+          "summary": { "type": "string", "description": "One line on what the subsystem does." }
+        }
+      }
+    },
+    "libraryPolicy": {
+      "type": "object",
+      "description": "Library policy every subsystem inherits unless its blueprint sets config.libraryPolicy.",
+      "properties": {
+        "minStars": { "type": "integer", "description": "Minimum stars." },
+        "maxMonthsSinceRelease": { "type": "integer", "description": "Maximum months since the last release." },
+        "licenses": { "type": "array", "items": { "type": "string" }, "description": "Allowed licenses (SPDX)." }
+      }
+    },
+    "libraries": {
+      "type": "array",
+      "description": "Libraries every subsystem may list in a module's packages. Add them at the root with `af libs add <pkg> --purpose \"…\"`.",
+      "items": { "type": "object", "required": ["name", "purpose"], "properties": { "name": { "type": "string" }, "purpose": { "type": "string" } } }
+    }
+  }
+}

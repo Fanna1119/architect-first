@@ -34,6 +34,11 @@ const step = (path: string, key: string | number, value: unknown) => {
 };
 
 export function checkSchema(bp: unknown): Issues {
+  // runtime-only fields (a workspace's external modules and shared libraries) are never saved
+  if (bp && typeof bp === "object" && ("externals" in bp || "sharedLibraries" in bp)) {
+    const { externals: _e, sharedLibraries: _s, ...saved } = bp as Record<string, unknown>;
+    bp = saved;
+  }
   const root = schema();
   const errors: string[] = [];
   const warnings: string[] = [];

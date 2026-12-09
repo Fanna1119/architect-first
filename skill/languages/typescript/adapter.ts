@@ -90,20 +90,31 @@ function renderContract(bp: Blueprint, m: Module): string {
 function renderComposition(bp: Blueprint, m: Module): string {
   const P = pascal(m.id);
   const e = ext(bp, EXT);
-  const slots = plan(bp, m);
-  const mods = [...new Map(slots.map((s) => [s.module.id, s.module])).values()].sort((a, b) => a.id.localeCompare(b.id));
+  const all = plan(bp, m);
+  const inputs = all.filter((s) => s.external);
+  const slots = all.filter((s) => !s.external);
+  const mods = [...new Map(all.map((s) => [s.module.id, s])).values()].sort((a, b) => a.module.id.localeCompare(b.module.id));
   let out = GENERATED_HEADER + "\n";
-  for (const t of mods) {
+  for (const { module: t, external } of mods) {
     out += `import type { ${pascal(t.id)}Api } from "${depSpecifier(bp, m, t, "contract", e)}";\n`;
-    out += `import { create${pascal(t.id)} } from "${depSpecifier(bp, m, t, "index", e)}";\n`;
+    if (!external) out += `import { create${pascal(t.id)} } from "${depSpecifier(bp, m, t, "index", e)}";\n`;
   }
   out += "\n" + jsdoc("", [`Composition root: ${m.responsibility}`, "The only place where factories are called and ports are bound to implementations."]) + "\n";
   out += `export interface ${P}Container {\n`;
   for (const s of slots)
     out += `${s.port ? `  /** [${s.port.id}] port → [${s.module.id}] */\n` : ""}  ${s.key}: ${pascal(s.module.id)}Api;\n`;
   out += "}\n\n";
+  if (inputs.length) {
+    out += jsdoc("", ["Services built by other subsystems' composition roots, passed in by whoever wires the subsystems together."]);
+    out += `export interface ${P}External {\n`;
+    for (const s of inputs) out += `  /** [${s.module.id}] */\n  ${s.key}: ${pascal(s.module.id)}Api;\n`;
+    out += "}\n\n";
+  }
   out += jsdoc("", ["Wire every service. Pass overrides to swap any instance (tests, other environments)."]);
-  out += `export function compose${P}(overrides: Partial<${P}Container> = {}): ${P}Container {\n`;
+  out += inputs.length
+    ? `export function compose${P}(external: ${P}External, overrides: Partial<${P}Container> = {}): ${P}Container {\n` +
+      `  const { ${inputs.map((s) => s.key).join(", ")} } = external;\n`
+    : `export function compose${P}(overrides: Partial<${P}Container> = {}): ${P}Container {\n`;
   for (const s of slots)
     out += `  const ${s.key} = overrides.${s.key} ?? create${pascal(s.module.id)}({${s.deps.length ? ` ${s.deps.join(", ")} ` : ""}});\n`;
   out += `  return { ${slots.map((s) => s.key).join(", ")} };\n}\n`;

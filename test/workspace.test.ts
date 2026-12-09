@@ -160,3 +160,146 @@ describe("workspaces", () => {
     expect(w.af(".", "status", "--in", "x").out).toContain("--in needs a workspace");
   });
 });
+
+/** imaging (the example, exporting todo-list and task) and filters (report uses them), approved and scaffolded */
+async function connected() {
+  const w = await workspace();
+  await w.write("tsconfig.base.json", await Bun.file(join(ROOT, "tsconfig.json")).text());
+  await w.write("tsconfig.json", JSON.stringify({ extends: "./tsconfig.base.json" }));
+  const imaging = await w.json(".architect/subsystems/imaging/blueprint.json");
+  await w.write(".architect/subsystems/imaging/blueprint.json", { ...imaging, exports: ["task", "todo-list"] });
+  const filters = await w.json(".architect/subsystems/filters/blueprint.json");
+  filters.modules = [
+    {
+      id: "report",
+      layer: "feature",
+      responsibility: "Summarizes the to-do list.",
+      dependsOn: ["imaging:todo-list", "imaging:task"],
+      uses: { "imaging:todo-list": ["list"] },
+      types: [{ name: "Summary", definition: "{ open: number; done: number; first?: Task }" }],
+      api: [{ name: "summarize", signature: "() => Promise<Summary>", doc: "Counts open and done tasks.", behaviors: ["counts open and done tasks"] }],
+    },
+    { id: "filters-app", layer: "app", kind: "composition", responsibility: "Wires the filters subsystem.", dependsOn: ["report"] },
+  ];
+  await w.write(".architect/subsystems/filters/blueprint.json", filters);
+  return w;
+}
+
+describe("references between subsystems", () => {
+  test("a module uses another subsystem's exported modules: generated code, context, typecheck, verify", async () => {
+    const w = await connected();
+    expect(w.af(".", "approve", "--in", "imaging").code).toBe(0);
+    const approve = w.af(".", "approve", "--in", "filters");
+    expect(approve.out).toContain("Recorded the current contract of imaging:task, imaging:todo-list (imports).");
+    expect((await w.json(".architect/subsystems/filters/blueprint.json")).imports).toMatchObject({
+      "imaging:todo-list": { hash: expect.any(String) },
+      "imaging:task": { hash: expect.any(String) },
+    });
+    expect(w.af(".", "scaffold", "--in", "imaging").code).toBe(0);
+    expect(w.af(".", "scaffold", "--in", "filters").code).toBe(0);
+
+    const contract = await Bun.file(join(w.dir, "filters/src/report/contract.ts")).text();
+    expect(contract).toContain('import type { Task } from "../../../imaging/src/task/contract";');
+    expect(contract).toContain('import type { TodoListApi } from "../../../imaging/src/todo-list/contract";');
+    expect(contract).toContain('todoList: Pick<TodoListApi, "list">;');
+    // the composition root receives todo-list; only imaging's composition root builds it
+    const wiring = await Bun.file(join(w.dir, "filters/src/filters-app/contract.ts")).text();
+    expect(wiring).toContain("export interface FiltersAppExternal {");
+    expect(wiring).toContain("export function composeFiltersApp(external: FiltersAppExternal, overrides: Partial<FiltersAppContainer> = {})");
+    expect(wiring).not.toContain("createTodoList");
+
+    const context = w.af("filters", "context", "report").out;
+    expect(context).toContain("### imaging:todo-list — injected as deps.todoList (only: list)");
+    expect(context).toContain("list: (filter?: ListFilter) => Promise<Task[]>");
+
+    const tsc = Bun.spawnSync(["bunx", "tsc", "--noEmit", "-p", w.dir], { cwd: w.dir, stdout: "pipe", stderr: "pipe" });
+    expect(tsc.stdout.toString()).toBe("");
+    const verify = w.af(".", "verify");
+    expect(verify.out).toContain("2/2 subsystem(s) pass");
+    expect(w.af("filters", "verify").out).toContain("✓ imaging:todo-list (synced ");
+
+    const impact = w.af(".", "impact", "imaging:todo-list");
+    expect(impact.out).toContain("filters:report  uses list");
+    expect(w.af(".", "graph").out).toMatch(/core +imaging/);
+  }, 60_000);
+
+  test("a changed contract fails the consumer's verify until it syncs", async () => {
+    const w = await connected();
+    w.af(".", "approve", "--in", "imaging");
+    w.af(".", "approve", "--in", "filters");
+    w.af(".", "reopen", "todo-list", "--in", "imaging", "--reason", "count tasks");
+    w.af(".", "api", "add", "todo-list", "count", "--in", "imaging", "--sig", "() => Promise<number>", "--doc", "Number of tasks", "--behavior", "counts every task");
+    const approve = w.af(".", "approve", "todo-list", "--in", "imaging");
+    expect(approve.out).toContain("[todo-list] is exported (owners: @imaging-team); used by filters:report.");
+
+    const verify = w.af("filters", "verify");
+    expect(verify.code).toBe(1);
+    expect(verify.out).toContain("✗ imaging:todo-list: its contract changed since filters synced it");
+    const sync = w.af("filters", "sync");
+    expect(sync.out).toContain("~ imaging:todo-list (changed since ");
+    expect(w.af("filters", "verify").out).toContain("✓ imaging:todo-list");
+    expect(w.af("filters", "sync").out).toBe("Imports already up to date.\n");
+  });
+
+  test("references that can't be used are errors with the reason", async () => {
+    const w = await connected();
+    const filters = await w.json(".architect/subsystems/filters/blueprint.json");
+    const set = async (deps: string[]) => {
+      filters.modules[0].dependsOn = deps;
+      filters.modules[0].uses = {};
+      delete filters.modules[0].uses;
+      await w.write(".architect/subsystems/filters/blueprint.json", filters);
+      return w.af(".", "validate", "--in", "filters").out;
+    };
+    expect(await set(["imaging:clock"])).toContain('reference "imaging:clock": [clock] is internal to imaging; imaging exports task, todo-list');
+    expect(await set(["nowhere:x"])).toContain('reference "nowhere:x": no subsystem "nowhere"');
+    expect(await set(["filters:filters-app"])).toContain('[filters-app] is in this subsystem; refer to it as "filters-app"');
+    expect(await set(["imaging:nope"])).toContain('subsystem "imaging" has no module "nope"');
+
+    // a lower workspace layer may not use a higher one, even an exported module
+    await w.write(".architect/subsystems/filters/blueprint.json", { ...filters, exports: ["report"] });
+    const imaging = await w.json(".architect/subsystems/imaging/blueprint.json");
+    imaging.modules.find((m: { id: string }) => m.id === "todo-list").dependsOn.push("filters:report");
+    await w.write(".architect/subsystems/imaging/blueprint.json", imaging);
+    const up = w.af(".", "validate");
+    expect(up.out).toContain("imaging (core) must not depend on the higher workspace layer filters (features)");
+    expect(up.out).toContain("subsystem cycle: ");
+    expect(up.code).toBe(1);
+  });
+
+  test("shared libraries at the workspace root count for every subsystem", async () => {
+    const w = await connected();
+    const add = w.af(".", "libs", "add", "zod", "--purpose", "validation");
+    expect(add.out).toContain("Recorded zod in .architect/workspace.json libraries");
+    const filters = await w.json(".architect/subsystems/filters/blueprint.json");
+    filters.modules[0].packages = ["zod"];
+    filters.libraries = [];
+    await w.write(".architect/subsystems/filters/blueprint.json", filters);
+    expect(w.af(".", "validate", "--in", "filters").out).not.toContain('"zod", which is not in blueprint.libraries');
+    expect(existsSync(join(w.dir, ".architect/workspace.schema.json"))).toBe(true);
+  });
+
+  test("workspace split moves modules and rewrites references everywhere", async () => {
+    const w = await connected();
+    w.af(".", "approve", "--in", "imaging");
+    w.af(".", "approve", "--in", "filters");
+    mkdirSync(join(w.dir, "tasks"));
+    expect(w.af(".", "workspace", "add", "tasks", "--path", "tasks", "--layer", "core").code).toBe(0);
+    const split = w.af(".", "workspace", "split", "imaging", "tasks", "--modules", "task");
+    expect(split.code).toBe(0);
+    expect(split.out).toContain("moved task from imaging to tasks");
+    expect(split.out).toContain("rewrote references in filters");
+    expect(split.out).toContain("tasks now exports task");
+
+    const tasks = await w.json(".architect/subsystems/tasks/blueprint.json");
+    expect(tasks.modules.map((m: { id: string; path?: string }) => [m.id, m.path])).toEqual([["task", "imaging/src/task"]]);
+    const imaging = await w.json(".architect/subsystems/imaging/blueprint.json");
+    expect(imaging.exports).toEqual(["todo-list"]);
+    expect(imaging.modules.find((m: { id: string }) => m.id === "todo-list").dependsOn).toContain("tasks:task");
+    const filters = await w.json(".architect/subsystems/filters/blueprint.json");
+    expect(filters.modules[0].dependsOn).toEqual(["imaging:todo-list", "tasks:task"]);
+    expect(Object.keys(filters.imports)).toContain("tasks:task");
+    expect(await Bun.file(join(w.dir, ".architect/subsystems/tasks/decisions.md")).text()).toContain("moved task from imaging to tasks");
+    expect(w.af(".", "validate").out).toContain("0 error(s)");
+  });
+});
