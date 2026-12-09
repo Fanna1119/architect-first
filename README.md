@@ -32,11 +32,13 @@ Counted from stubs and test todos; `af verify --run` shows whether it passes.
 
 Every number is counted from the code and the blueprint: approved contracts, generated files, the stubs still left and the tests still marked todo. No LLM is involved in counting. How the percentage is built is under [Progress](#progress).
 
+> **New here?** [GUIDE.md](GUIDE.md) is a short step-by-step walkthrough: setting up a project, then each phase from requirements to QA handoff, with what you say and what Claude does. This README is the full reference.
+
 ---
 
 ## Usage
 
-In any project, inside Claude Code (after [installing](#installation) the skill):
+In any project, inside Claude Code (after [installing](#installation) the skill). For a walkthrough of a whole project, see [GUIDE.md](GUIDE.md).
 
 | Command | What happens |
 |---|---|

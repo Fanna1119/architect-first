@@ -22,11 +22,11 @@ The brief lists:
 
 If the project has conventions to enforce and no `.architect/review-rules.md`, offer to create it from `templates/review-rules.md`.
 
-Read the changed lines and enough surrounding code to understand them. Don't read the whole repository. For a module, `$AF context <id>` gives its contract and dependency signatures.
+Read the changed lines and as much surrounding code as you need to judge them. For a module, `$AF context <id>` gives its contract and dependency signatures without opening other files.
 
 ## 2. Review through each lens
 
-Look at the change through every lens below. For a large change (more than about 5 files or 300 changed lines), and when you can run subagents, give each lens to its own subagent. Pass it the brief and the lens's questions, and have it return findings only, each as `lens · severity · file:line · title · evidence · fix`. Otherwise, go through the lenses yourself, one after another.
+The lenses below are what a finding can be about; each finding is recorded under one of them. Usually you review the change yourself. When it's too large to hold in one context, split it by the code each part needs (modules or groups of files), not by lens: each subagent gets the brief for its part, looks through every lens, and returns findings as `lens · severity · file:line · title · evidence · fix`.
 
 - **correctness**:
   - logic errors, unhandled cases (empty, null, overflow, concurrency)
@@ -84,9 +84,9 @@ Severity:
 
 Every finding needs evidence that points at code, not a general worry.
 
-## 3. Verify every finding (the step that makes the review worth reading)
+## 3. Confirm or reject each finding
 
-Challenge each unverified finding, including the static checks marked unverified. If you can, use a different subagent from the one that found it, and don't let it see the original reasoning.
+The report is only worth reading if what it calls confirmed holds up, so every finding, including the static checks marked unverified, gets a verdict before the report. A finding is confirmed when you can show it, not when it seems plausible:
 
 - Can it actually happen? Is the code path reachable with real inputs?
 - Is it already handled somewhere else (a caller, a guard, the type system, the framework)?
@@ -101,7 +101,7 @@ $AF review verify R-004 --confirm --reason "failing test in src/x/impl.test.ts r
 $AF review verify R-007 --reject --reason "guarded by the caller: src/api/routes.ts:31"
 ```
 
-When in doubt, reject it, or leave it unverified and say why. A short report the user trusts beats a long one they have to triage.
+If you can't show it, reject it or leave it unverified and say why. A short report the user trusts beats a long one they have to triage. For a high-stakes finding you're unsure of, a fresh subagent that sees only the code and the claim (not your reasoning) is a useful second look; it isn't needed for every finding.
 
 ## 4. Report
 
@@ -115,7 +115,7 @@ Don't fix anything unless the user asks. If they do:
 - mark it with `$AF review resolve <id>`, or `--wontfix --reason "…"` when the user decides not to fix it
 - run `$AF review` again with the same scope
 
-Static-check findings close by themselves once the check no longer fires. A finding that needs a contract change is a contract change request (`phases/implement.md`). It never gets worked around in code.
+Static-check findings close by themselves once the check no longer fires. A finding that needs a contract change is a contract change request (`phases/implement.md`), so the fix goes through the blueprint rather than around it.
 
 Posting findings to a pull request is outward-facing: do it only when the user asks, for example as `gh pr review` comments.
 
