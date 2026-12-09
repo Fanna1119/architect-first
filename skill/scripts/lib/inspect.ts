@@ -28,10 +28,17 @@ export function isEntryPoint(root: string, bp: Blueprint, abs: string, matchers 
   return matchers.some((g) => g.match(inSrc));
 }
 
+/** A module's source directory, plus its test directory when the language keeps tests apart */
+export function moduleDirs(bp: Blueprint, m: Module): string[] {
+  const dir = modulePath(bp, m);
+  const test = adapterFor(bp).testDir?.(dir) ?? dir;
+  return test === dir ? [dir] : [dir, test];
+}
+
 /** Resolves a file to the module owning it: the deepest module directory containing it */
 export function ownerResolver(root: string, bp: Blueprint) {
   const dirs = bp.modules
-    .map((m) => ({ m, abs: resolve(root, modulePath(bp, m)) }))
+    .flatMap((m) => moduleDirs(bp, m).map((d) => ({ m, abs: resolve(root, d) })))
     .sort((a, b) => b.abs.length - a.abs.length);
   return (abs: string) => dirs.find((d) => abs === d.abs || abs.startsWith(d.abs + sep))?.m;
 }
@@ -40,7 +47,8 @@ export function ownerResolver(root: string, bp: Blueprint) {
 export async function moduleOwnFiles(root: string, bp: Blueprint, m: Module): Promise<string[]> {
   const ownerOf = ownerResolver(root, bp);
   const matchers = entryPointMatchers(bp);
-  return (await listFiles(root, bp, modulePath(bp, m))).filter(
+  const files = (await Promise.all(moduleDirs(bp, m).map((d) => listFiles(root, bp, d)))).flat();
+  return files.filter(
     (file) => ownerOf(file)?.id === m.id && !isEntryPoint(root, bp, file, matchers),
   );
 }
@@ -249,7 +257,13 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
   const declared = bp.libraries ? ((await lang.declaredPackages?.(root)) ?? null) : null;
   const layerIdx = (m: Module) => bp.config.layers.indexOf(m.layer);
 
-  for (const file of await listFiles(root, bp, bp.config.srcRoot)) {
+  const testRoot = lang.testDir?.(bp.config.srcRoot) ?? bp.config.srcRoot;
+  const files = await listFiles(root, bp, bp.config.srcRoot);
+  if (testRoot !== bp.config.srcRoot) {
+    files.push(...(await listFiles(root, bp, testRoot)));
+    projectOwned.add(resolve(root, bp.config.flowTests ?? lang.flowTestFile));
+  }
+  for (const file of files) {
     const entry = isEntryPoint(root, bp, file, entryPoints);
     const self = entry ? undefined : ownerOf(file);
     const relFile = relative(root, file);
@@ -265,12 +279,13 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
         // third-party package: only modules that declare it may import it (tests are exempt)
         const pkg = bp.libraries ? lang.packageOf(spec) : null;
         if (pkg && declared && !declared.has(normPkg(pkg))) continue;
-        if (pkg && !isTest && !(self.packages ?? []).some((p) => normPkg(p) === normPkg(pkg)))
+        const provides = (lib: string) => (lang.providesImport ? lang.providesImport(lib, spec) : normPkg(lib) === normPkg(pkg!));
+        if (pkg && !isTest && !(self.packages ?? []).some(provides))
           violations.push({
             file: relFile,
             spec,
             message: `[${self.id}] imports package "${pkg}" but does not list it in packages${
-              (bp.libraries ?? []).some((l) => normPkg(l.name) === normPkg(pkg)) ? "" : " (and it is not an approved library; research it first)"
+              (bp.libraries ?? []).some((l) => provides(l.name)) ? "" : " (and it is not an approved library; research it first)"
             }`,
           });
         continue;
@@ -297,7 +312,7 @@ export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ viol
         .replace(/\.[A-Za-z0-9]+$/, "")
         .split(sep)
         .join("/");
-      const fromTest = isTest || base(relative(resolve(root, modulePath(bp, self)), file)) === testingBase;
+      const fromTest = isTest || file === resolve(root, moduleFiles(bp, self).testing);
       if (inner === testingBase) {
         if (!fromTest)
           violations.push({ file: relFile, spec, message: `[${self.id}] imports [${other.id}]'s test doubles outside a test; fakes are for tests only` });

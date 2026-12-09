@@ -2,35 +2,73 @@
 
 The architect-first core knows nothing about language syntax. The blueprint, validation, dependency graph, approval gates, status, `next`, `context`, boundary rules and phase instructions are the same for every language.
 
-Everything that depends on syntax or file layout goes through a **language adapter**: one file in this directory that implements the `LanguageAdapter` interface from [`types.ts`](./types.ts).
+Everything that depends on syntax or file layout goes through a **language adapter**: an `adapter.ts` implementing the `LanguageAdapter` interface from [`types.ts`](../scripts/lib/languages/types.ts). Each adapter has its own folder:
 
-| Adapter | File | Notes |
+```
+<id>/
+  adapter.ts      the adapter (export default, or a named export)
+  example.json    optional: the to-do example blueprint in this language's syntax
+  README.md       optional: conventions and signature syntax
+```
+
+## Where adapters live
+
+`af` looks in three places, most specific first. An adapter with the same id in a more specific place replaces the other one.
+
+| Scope | Folder | For |
 |---|---|---|
-| `typescript` | [`typescript.ts`](./typescript.ts) | Types + interfaces; completeness enforced by `tsc` |
-| `typescript-feature` | [`typescript-feature.ts`](./typescript-feature.ts) | Derived from `typescript` for feature-app layouts: `service.ts` impl, `__tests__/service.test.ts`, `index.ts` left to the framework (declare framework entry files in `config.entryPoints`) |
-| `rust` | [`rust.ts`](./rust.ts) | Structs, enums and `Send + Sync` traits; `Arc<dyn Trait>` injection; non-path imports (`resolveImport`), a generated crate root (`projectFiles`); completeness enforced by `cargo check` |
+| project | `<project>/.architect/languages/<id>/` | conventions of one project or framework; committed with the project, so the team shares it |
+| user | `~/.architect-first/languages/<id>/` (`$ARCHITECT_FIRST_HOME` moves it) | your own adapters, reused across projects on this machine |
+| built-in | this folder | general-purpose languages that ship with the skill |
 
-Shared helpers (signature parsing, test generation, import scanning) live in [`es-common.ts`](./es-common.ts).
+`af languages` lists every adapter with its scope and example blueprint. A project or user adapter that fails to load is skipped with a message naming the file.
+
+Project and user adapters import helpers from `"architect-first"`: a module `af` provides at runtime with the blueprint helpers, the adapter types and the built-in adapters (see [`kit.ts`](../scripts/lib/languages/kit.ts)). They never import from the skill's install path, which differs per machine and changes with plugin updates.
+
+| Built-in | Folder | Notes |
+|---|---|---|
+| `typescript` | [`typescript/`](./typescript/adapter.ts) | Types + interfaces; completeness enforced by `tsc`. Shared ES helpers (signature parsing, test generation, import scanning) in [`common.ts`](./typescript/common.ts) |
+| `rust` | [`rust/`](./rust/adapter.ts) | Structs, enums and `Send + Sync` traits; `Arc<dyn Trait>` injection; non-path imports (`resolveImport`), a generated crate root (`projectFiles`); completeness enforced by `cargo check` |
+
+Example user adapters live in the architect-first repo under [`examples/languages/`](../../examples/languages/): `kotlin` (Android/JVM) and `typescript-feature` (a framework layout derived from `typescript`). Copy one to `~/.architect-first/languages/` or a project's `.architect/languages/` to use it.
 
 ## Adding a language or framework
 
-The easiest route is to let Claude do it: `/architect-first new-language <id>` follows [`phases/new-language.md`](../../../phases/new-language.md) and works through the steps below until the conformance suite passes.
+The easiest route is to let Claude do it: `/architect-first new-language <id>` follows [`phases/new-language.md`](../phases/new-language.md).
 
-### 1. Create `languages/<id>.ts`
+**A framework variant of a supported language** (a different file layout, test runner or entry points) is a small derived adapter. Spread the base adapter and override what differs:
+
+```ts
+import { typescript, type LanguageAdapter } from "architect-first";
+
+const adapter: LanguageAdapter = {
+  ...typescript,
+  id: "typescript-nestjs",
+  detect: [], // never auto-detected; choose it with `af init --language typescript-nestjs`
+  description: "TypeScript + NestJS: services as @Injectable providers",
+  renderImpl(bp, m) { /* @Injectable() class implementing <X>Api */ },
+};
+export default adapter;
+```
+
+Put it in `.architect/languages/typescript-nestjs/adapter.ts` (this project) or `~/.architect-first/languages/typescript-nestjs/adapter.ts` (all your projects).
+
+### 1. Create the adapter
 
 Start with the generator:
 
 ```sh
-bun skill/scripts/af.ts languages new python --ext py --detect pyproject.toml,requirements.txt
+bun skill/scripts/af.ts languages new python --ext py --detect pyproject.toml,requirements.txt            # this project
+bun skill/scripts/af.ts languages new python --ext py --detect pyproject.toml,requirements.txt --user     # all your projects
+bun skill/scripts/af.ts languages new python --ext py --detect pyproject.toml,requirements.txt --builtin  # ship it with the skill
 ```
 
-It writes `languages/python.ts`, a skeleton that compiles and is already registered (step 2). The data fields (file names, glob, detection) are filled in. Every member that needs knowledge of the language is a `todo("…")` that throws `The python adapter is a skeleton: implement renderContract …`, so `af` and the tests tell you what's still missing.
+It writes `<scope folder>/python/adapter.ts`, a skeleton that `af` picks up right away (`--builtin` also registers it in `index.ts`). The data fields (file names, glob, detection) are filled in. Every member that needs knowledge of the language is a `todo("…")` that throws `The python adapter is a skeleton: implement renderContract in …`, so `af` tells you what's still missing.
 
 A finished adapter looks roughly like this:
 
 ```ts
-import { apiOf } from "../blueprint";
-import type { LanguageAdapter } from "./types";
+import { apiOf, type LanguageAdapter } from "architect-first"; // built-in: "../../scripts/lib/blueprint" and "…/types"
 
 export const python: LanguageAdapter = {
   id: "python",
@@ -63,17 +101,13 @@ export const python: LanguageAdapter = {
 };
 ```
 
-### 2. Register it in [`index.ts`](./index.ts)
+### 2. Built-in only: register it in [`index.ts`](../scripts/lib/languages/index.ts)
 
-`af languages new` already did this. By hand:
+`af languages new --builtin` already did this. By hand: import it and add it to `BUILTIN`. Project and user adapters need no registration.
 
-```ts
-export const ADAPTERS = [typescript, python];
-```
+### 3. Built-in only: add a conformance fixture and run the tests
 
-### 3. Add a conformance fixture and run the tests
-
-[`test/conformance.test.ts`](../../../../test/conformance.test.ts) runs the full scaffold, verify, status, boundaries, drift and next checks against **every registered adapter**. It needs a few facts about your language (see the `rust` fixture for a non-ES example):
+[`test/conformance.test.ts`](../../test/conformance.test.ts) runs the full scaffold, verify, status, boundaries, drift and next checks against **every registered adapter**. It needs a few facts about your language (see the `rust` fixture for a non-ES example):
 
 ```ts
 python: {
@@ -88,7 +122,9 @@ python: {
 },
 ```
 
-Add `skill/templates/blueprint.example.<id>.json` (the to-do example in your language's syntax); the tests pick it up automatically.
+Add `languages/<id>/example.json` (the to-do example in your language's syntax); the tests pick it up automatically.
+
+For a project or user adapter, try it on the project instead: `af init --language <id>`, a small blueprint, `af scaffold`, then the language's own typecheck.
 
 `bun test` fails with a pointer to this map if the fixture is missing. For compiler-level guarantees (e.g. "a missing API member is a type error"), add your language to `test/typecheck.test.ts` or a sibling test.
 
@@ -131,16 +167,4 @@ Blueprint `signature` and `definition` strings are copied verbatim into generate
 A framework is usually a variation of an existing language, so there are two options:
 
 - **Option on an existing adapter.** Small differences (test runner, import style) are handled by reading `config.testFramework`, `config.importExtension` or `config.options`. The TypeScript adapter handles `bun | vitest | jest` this way.
-- **Derived adapter.** For bigger differences (e.g. React components as modules, NestJS providers, WordPress plugins), spread the base adapter and override what differs:
-
-  ```ts
-  import { typescript } from "./typescript";
-  export const typescriptNest: LanguageAdapter = {
-    ...typescript,
-    id: "typescript-nestjs",
-    description: "TypeScript + NestJS: services as @Injectable providers",
-    renderImpl(bp, m) { /* @Injectable() class implementing <X>Api */ },
-  };
-  ```
-
-Register the derived adapter like any other. It gets the full conformance suite for free.
+- **Derived adapter.** For bigger differences (React components as modules, NestJS providers, a feature-folder layout), spread the base adapter and override what differs, as shown under "Adding a language or framework". Keep it in the project or user folder unless it's useful to everyone.

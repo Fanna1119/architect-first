@@ -1,0 +1,555 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Fanna1119/architect-first/skill/templates/blueprint.schema.json",
+  "title": "architect-first blueprint",
+  "description": "The source of truth for an architect-first project: modules, layers, dependencies and typed contracts. Code is generated from it (`af scaffold`). Edit it with `af module|api|type|error|event|invariant|dep|subscribe|flow add`; approved modules must be reopened first (`af reopen`). Signatures, type definitions and payloads are written in the target language's syntax.",
+  "type": "object",
+  "required": [
+    "version",
+    "project",
+    "config",
+    "modules"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Path or URL of this schema, for editor validation and completion."
+    },
+    "version": {
+      "const": 1,
+      "description": "Blueprint format version. Always 1."
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Project name."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One sentence on what the project is."
+        }
+      },
+      "description": "What the project is called and what it does."
+    },
+    "config": {
+      "$ref": "#/$defs/config"
+    },
+    "modules": {
+      "type": "array",
+      "description": "The building blocks, in any order (`af graph` gives the dependency order).",
+      "items": {
+        "$ref": "#/$defs/module"
+      }
+    },
+    "libraries": {
+      "type": "array",
+      "description": "Approved third-party packages. When present (even empty), a module may import only the packages it lists in `packages`, and `af verify` enforces it. Add entries with `af libs add`, which records the evidence.",
+      "items": {
+        "$ref": "#/$defs/library"
+      }
+    },
+    "flows": {
+      "type": "array",
+      "description": "End-to-end user flows from requirements.md. Each becomes one pending end-to-end test; an iteration is done when each has a real one.",
+      "items": {
+        "$ref": "#/$defs/flow"
+      }
+    }
+  },
+  "$defs": {
+    "kebabId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z_$][\\w$]*$"
+    },
+    "moduleRef": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "description": "Id of another module."
+    },
+    "config": {
+      "type": "object",
+      "description": "How code is generated and checked. `af init` fills in the language adapter's defaults.",
+      "required": [
+        "language",
+        "srcRoot",
+        "layers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "type": "string",
+          "description": "Language adapter id; `af languages` lists them: built-in typescript and rust, plus adapters in .architect/languages/<id>/ and ~/.architect-first/languages/<id>/."
+        },
+        "srcRoot": {
+          "type": "string",
+          "description": "Project-relative directory holding the module directories (Kotlin: ends in the base package, e.g. app/src/main/kotlin/com/example/app)."
+        },
+        "testFramework": {
+          "type": "string",
+          "description": "Test runner the adapter targets. TypeScript: bun | vitest | jest."
+        },
+        "importExtension": {
+          "type": "string",
+          "enum": [
+            "",
+            ".js",
+            ".ts"
+          ],
+          "description": "TypeScript: extension on relative imports. \"\" for bundlers, \".js\" for Node ESM."
+        },
+        "moduleDirCase": {
+          "type": "string",
+          "enum": [
+            "kebab",
+            "snake"
+          ],
+          "description": "Module directory naming: kebab = the id as-is (src/todo-list); snake = src/todo_list (Rust, Kotlin)."
+        },
+        "options": {
+          "type": "object",
+          "description": "Free-form adapter options. Rust: { \"crateRoot\": \"src/lib.rs\" | false }. Kotlin: { \"package\": \"com.example.app\" }."
+        },
+        "layers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered layers, lowest first. A module may depend only on its own or lower layers."
+        },
+        "allowSameLayerDeps": {
+          "type": "boolean",
+          "description": "Whether modules may depend on modules in the same layer (default true)."
+        },
+        "aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Import alias prefixes, e.g. { \"@/\": \"src/\" }, so boundary checks can resolve them."
+        },
+        "commands": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Shell commands `af verify --run` runs in the project root.",
+          "properties": {
+            "typecheck": {
+              "type": "string"
+            },
+            "test": {
+              "type": "string"
+            },
+            "lint": {
+              "type": "string"
+            }
+          }
+        },
+        "libraryPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Thresholds `af libs` uses for its verdict.",
+          "properties": {
+            "minStars": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Default 500."
+            },
+            "maxMonthsSinceRelease": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Warn when the latest release is older. Default 12."
+            },
+            "licenses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Acceptable SPDX license ids."
+            }
+          }
+        },
+        "maxApiFunctions": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Warn when a module exposes more functions than this (default 8)."
+        },
+        "flowTests": {
+          "type": "string",
+          "description": "Project-relative file for the end-to-end flow tests (default per adapter)."
+        },
+        "entryPoints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "srcRoot-relative globs of app-edge files that belong to no module (framework entry files), so they aren't reported as orphans."
+        }
+      }
+    },
+    "module": {
+      "type": "object",
+      "required": [
+        "id",
+        "layer",
+        "responsibility"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/kebabId",
+          "description": "Unique kebab-case id; also the directory name."
+        },
+        "layer": {
+          "type": "string",
+          "description": "One of config.layers."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "service",
+            "library",
+            "port",
+            "composition"
+          ],
+          "description": "service (default): factory create<X>(deps) returning <X>Api, dependencies injected. library: pure functions and types, imported directly. port: interface only, implemented by a service with `implements`. composition: generated wiring that instantiates services and binds ports."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "draft",
+            "approved"
+          ],
+          "description": "Set by `af approve` / `af reopen`. Approved contracts are frozen."
+        },
+        "responsibility": {
+          "type": "string",
+          "description": "One sentence: what this module is responsible for."
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/moduleRef"
+          },
+          "description": "Modules this one may use. Services and ports among them are injected; libraries are imported."
+        },
+        "implements": {
+          "$ref": "#/$defs/moduleRef",
+          "description": "service only: the port this module implements. Its API is the port's; list the port in dependsOn."
+        },
+        "uses": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "description": "service only, interface segregation: dependency id → the API members actually used, e.g. { \"events\": [\"emit\"] }."
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/moduleRef"
+          },
+          "description": "composition only: port id → id of the module implementing it."
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/type"
+          },
+          "description": "Named types this module exports; other modules reference them by name (declare dependsOn)."
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/error"
+          },
+          "description": "Errors this module raises; list them in an API function's throws."
+        },
+        "api": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/apiFn"
+          },
+          "description": "Public functions. Not for modules with `implements` (they inherit the port's)."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/event"
+          },
+          "description": "Events this module emits; names are unique project-wide."
+        },
+        "subscribes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/subscription"
+          },
+          "description": "Events from other modules this one listens to; each gets a test todo."
+        },
+        "invariants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Rules that always hold; each gets a test todo."
+        },
+        "openQuestions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Unresolved questions. A module can't be approved while any remain."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Implementation notes shown in `af context`."
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Third-party packages this module may import; each must be in blueprint.libraries."
+        },
+        "allowSideEffects": {
+          "type": "boolean",
+          "description": "Exempt from the hidden-dependency check (e.g. an adapter wrapping fetch)."
+        },
+        "path": {
+          "type": "string",
+          "description": "Project-relative directory, when not <srcRoot>/<id> (not supported by the rust and kotlin adapters), e.g. to adopt existing code in a refactor."
+        },
+        "acknowledge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "api-size": {
+              "type": "string",
+              "description": "Why a large API is one cohesive surface."
+            }
+          },
+          "description": "Acknowledged warnings, id → reason."
+        },
+        "approvedAt": {
+          "type": "string",
+          "description": "Set by `af approve`. Don't edit."
+        },
+        "approvedHash": {
+          "type": "string",
+          "description": "Hash of the contract as approved, set by `af approve`. Don't edit."
+        }
+      }
+    },
+    "type": {
+      "type": "object",
+      "required": [
+        "name",
+        "definition"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "PascalCase; unique project-wide."
+        },
+        "definition": {
+          "type": "string",
+          "description": "In the target language. TypeScript: any type (\"{ title: string }\", \"'open' | 'done'\"). Rust: \"struct { a: A }\", \"struct(String)\", \"enum { A, B }\" or any type. Kotlin: \"data class(val a: A)\", \"value class(val value: String)\", \"enum class { A, B }\", \"sealed interface { … }\" or any type."
+        },
+        "doc": {
+          "type": "string"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "PascalCase, usually ending in Error; unique project-wide."
+        },
+        "doc": {
+          "type": "string",
+          "description": "When it's raised; also the default message."
+        }
+      }
+    },
+    "apiFn": {
+      "type": "object",
+      "required": [
+        "name",
+        "signature"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "camelCase (TypeScript, Kotlin) or snake_case (Rust)."
+        },
+        "signature": {
+          "type": "string",
+          "description": "In the target language. TypeScript: \"(input: AddTaskInput) => Promise<Task>\". Rust: \"(input: AddTaskInput) -> Result<Task, InvalidTitleError>\" (no self; \"async \" prefix). Kotlin: \"(input: AddTaskInput): Task\" (\"suspend \" prefix; no default values)."
+        },
+        "doc": {
+          "type": "string",
+          "description": "What it does, in one sentence."
+        },
+        "behaviors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Observable behaviors; each becomes one pending test."
+        },
+        "throws": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Error names it can raise (this module's errors or a dependency's)."
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "name",
+        "payload"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Dotted name, e.g. task.added; unique project-wide."
+        },
+        "payload": {
+          "type": "string",
+          "description": "In the target language. TypeScript: a type (\"{ task: Task }\"). Rust: \"{ task: Task }\", \"Task\" or \"\". Kotlin: \"(val task: Task)\", \"Task\" or \"\"."
+        },
+        "doc": {
+          "type": "string"
+        }
+      }
+    },
+    "subscription": {
+      "type": "object",
+      "required": [
+        "event",
+        "from"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "type": "string",
+          "description": "An event declared by module `from`."
+        },
+        "from": {
+          "$ref": "#/$defs/moduleRef",
+          "description": "The module that emits it."
+        },
+        "doc": {
+          "type": "string",
+          "description": "What this module does when it arrives."
+        }
+      }
+    },
+    "flow": {
+      "type": "object",
+      "required": [
+        "id",
+        "title"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/kebabId"
+        },
+        "title": {
+          "type": "string",
+          "description": "The flow as the user experiences it."
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the user does, in order."
+        },
+        "modules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/moduleRef"
+          },
+          "description": "Modules the flow passes through."
+        }
+      }
+    },
+    "library": {
+      "type": "object",
+      "required": [
+        "name",
+        "purpose"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Package name in its registry (npm name, crate, Maven group:artifact, or owner/repo for git)."
+        },
+        "purpose": {
+          "type": "string",
+          "description": "The capability it provides."
+        },
+        "version": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "stars": {
+          "type": "integer"
+        },
+        "lastRelease": {
+          "type": "string",
+          "description": "ISO date of the latest release."
+        },
+        "license": {
+          "type": "string"
+        },
+        "scorecard": {
+          "type": "number",
+          "description": "OpenSSF Scorecard score (0-10)."
+        },
+        "downloads": {
+          "type": "number",
+          "description": "Recorded by older versions; no longer collected."
+        },
+        "checked": {
+          "type": "string",
+          "description": "ISO date the evidence was collected (`af libs audit --update` refreshes it)."
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

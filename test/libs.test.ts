@@ -1,8 +1,8 @@
 /** Library research + third-party import enforcement. Offline: no network calls (set AF_NETWORK=1 for a live smoke test). */
 import { describe, test, expect } from "bun:test";
 import { type PackageInfo, fromGithubRepo, judge, packageInfo, repoId, toRegistry } from "../skill/scripts/lib/libs";
-import { esPackageOf } from "../skill/scripts/lib/languages/es-common";
-import { rust } from "../skill/scripts/lib/languages/rust";
+import { esPackageOf } from "../skill/languages/typescript/common";
+import { rust } from "../skill/languages/rust/adapter";
 import { validate } from "../skill/scripts/lib/project";
 import { mod, project } from "./helpers";
 

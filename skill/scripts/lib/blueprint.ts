@@ -103,7 +103,7 @@ export const DEFAULT_LIBRARY_POLICY: Required<LibraryPolicy> = {
 };
 
 export type Config = {
-  /** Language adapter id (see scripts/lib/languages/). e.g. "typescript" */
+  /** Language adapter id (`af languages`; built-ins in skill/languages/, others in .architect/languages/ or ~/.architect-first/languages/). e.g. "typescript" */
   language: string;
   srcRoot: string;
   /** Test runner the adapter targets. TypeScript adapter: "bun" | "vitest" | "jest" */
@@ -129,6 +129,8 @@ export type Config = {
 };
 
 export type Blueprint = {
+  /** Path of the JSON Schema, for editors ("./blueprint.schema.json") */
+  $schema?: string;
   version: 1;
   project: { name: string; summary?: string };
   config: Config;
@@ -379,7 +381,7 @@ export function validateStructure(bp: Blueprint): Issues {
   for (const m of bp.modules) {
     const at = `[${m.id}]`;
     if (!cfg.layers?.includes(m.layer)) err(`${at} unknown layer "${m.layer}" (layers: ${cfg.layers?.join(", ")})`);
-    if (m.kind && !MODULE_KINDS.includes(m.kind)) err(`${at} kind must be one of ${MODULE_KINDS.join(", ")}`);
+    // kind values are checked against the JSON Schema (schema.ts)
     if (!m.responsibility?.trim()) err(`${at} responsibility is required`);
 
     for (const n of exportedNames(m)) {

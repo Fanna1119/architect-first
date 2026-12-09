@@ -36,7 +36,7 @@ Commands: `init [--language <id>]`, `languages [new <id> --ext <ext>]`, `libs se
 
 **Edit the blueprint with commands, not scripts:** `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add`. They validate before saving (nothing is written if the edit adds an error), refuse approved modules (reopen first), and keep the JSON formatting stable.
 
-**Languages.** Generated code comes from a *language adapter* selected by `config.language` in the blueprint. Run `$AF languages` to see which ones are available (currently `typescript` and `rust`; framework variants can be added as derived adapters). Phases, rules and the blueprint are the same for every language. Only the generated files differ. If the project's language has no adapter, say so, and offer `new-language <id>` to build one (it changes the skill, not the project). Phases 1–3 still work without one, but don't hand-write a scaffold that imitates one.
+**Languages.** Generated code comes from a *language adapter* selected by `config.language` in the blueprint. Run `$AF languages` to see which ones are available and where each comes from. `typescript` and `rust` are built in. Others live in the project (`.architect/languages/<id>/`) or in the user's folder (`~/.architect-first/languages/<id>/`), and `af` loads them on its own. Phases, rules and the blueprint are the same for every language. Only the generated files differ. If the project's language or framework has no adapter, say so, and offer `new-language <id>` to build one. Phases 1–3 still work without one, but don't hand-write a scaffold that imitates one.
 
 ## Routing
 
@@ -55,7 +55,7 @@ Read **only** the phase file for the current step. Don't preload the others.
 | `review [--base ref]` | `phases/review.md` | verified findings in `.architect/review.json`, report in `.architect/REVIEW.md` | none (the user decides what to fix); `af verify` fails while a confirmed critical/high finding is open |
 | `qa-handoff` | `phases/qa-handoff.md` | scenarios in `.architect/qa.json`, each traced to its source and marked automated or human; the handoff in `.architect/QA.md` | none; results are recorded only when the user reports running a scenario; `af verify` fails while a failed critical/high scenario is open |
 | `refactor` | `phases/refactor.md` | `.architect/refactor.md`, flow tests pinning current behavior, then the codebase migrated module by module | user confirms behavior + passing flow tests; user approves the plan (covers design); every step keeps flow tests green |
-| `new-language <id>` | `phases/new-language.md` | a language adapter in the skill, passing the conformance suite | user agrees on the conventions; done when `bun test` passes and a scaffold typechecks |
+| `new-language <id>` | `phases/new-language.md` | a language adapter in `.architect/languages/<id>/` (default), `~/.architect-first/languages/<id>/` or the skill | user agrees on where it lives and the conventions; done when a scaffold typechecks |
 | `status` | (none) | run `$AF status` and `$AF next`; show the progress bars in a code block, then summarize in 3 lines | — |
 
 With **no argument**:
@@ -63,7 +63,7 @@ With **no argument**:
 - If `.architect/refactor.md` exists with unticked migration steps → continue `refactor` at the first open step.
 - Otherwise run `$AF status` and `$AF next`, then resume at the earliest incomplete phase. Draft modules go to `specify`, approved-but-unscaffolded ones to `scaffold`, ready ones to `implement <first from next>`. When every module in scope is complete and the flow todos are 0, offer `qa-handoff`.
 
-Field reference for the blueprint: `reference/blueprint.md`. Read it only in design/specify. A complete worked example is in `templates/blueprint.example.json` (TypeScript) and `templates/blueprint.example.rust.json` (Rust); signatures and types are always written in the target language's syntax. It's a tiny to-do app, and it's there to show **structure only**. Never copy its modules, names or types into a project unless the project really is a to-do app. Derive every module from the project's own `requirements.md`.
+Field reference for the blueprint: `reference/blueprint.md`. Read it only in design/specify. `.architect/blueprint.schema.json` is the same reference in machine-readable form: every field, its type, allowed values and a description. To check what a field means or whether it exists, look it up there instead of reading a whole template. `af validate` checks the blueprint against it and flags unknown fields, such as a misspelled `dependOn`. A complete worked example in the project's language is listed by `$AF languages` ("example blueprint"; the TypeScript one when an adapter has none). Signatures and types are always written in the target language's syntax. It's a tiny to-do app, and it's there to show **structure only**. Never copy its modules, names or types into a project unless the project really is a to-do app. Derive every module from the project's own `requirements.md`.
 
 ## Token discipline
 
@@ -88,6 +88,8 @@ Field reference for the blueprint: `reference/blueprint.md`. Read it only in des
   qa.json             QA handoff scenarios (af qa): steps, expected result, source, automation, reported result
   QA.md               generated QA handoff (af qa report)
   blueprint.json      machine-readable architecture + contracts (source of truth)
+  languages/<id>/     project language adapters (optional; af languages new)
+  blueprint.schema.json  JSON Schema of the blueprint (copied from the skill by init/scaffold; don't edit)
   decisions.md        append-only log of contract/architecture changes
   ARCHITECTURE.md     generated human view (af docs) — never edit
 src/<module>/          (file names per adapter; TypeScript shown)

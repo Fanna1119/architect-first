@@ -3,7 +3,7 @@
  * architect-first CLI — deterministic work so the LLM doesn't spend tokens on it.
  * Usage: bun af.ts <command> [args] [--root <dir>]
  */
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import {
   ARCH_DIR,
@@ -25,11 +25,12 @@ import {
   testGroups,
   topoOrder,
 } from "./lib/blueprint";
-import { ADAPTERS, adapterFor, detectAdapters, findAdapter } from "./lib/languages";
+import { ADAPTERS, type AdapterScope, adapterFor, adapterOrigin, detectAdapters, exampleBlueprint, findAdapter, languagesDir, loadAdapters } from "./lib/languages";
 import { ADAPTER_TODO, isAdapterId, registerAdapter, renderAdapterSkeleton } from "./lib/languages/skeleton";
 import { bar, boundaryCheck, flowStats, projectProgress, generatedDrift, moduleStats, projectFileStates, sideEffectCheck, subscriptionCheck } from "./lib/inspect";
 import { moduleFiles, validate } from "./lib/project";
 import { formatScan, scanProject } from "./lib/scan";
+import { SCHEMA_FILE, SCHEMA_PATH } from "./lib/schema";
 import {
   LENSES,
   OPEN,
@@ -71,10 +72,13 @@ const HELP = `architect-first (af)
 
   init [name] [--language <id>]   (language auto-detected from tsconfig.json/package.json, Cargo.toml…)
                               create .architect/ with blueprint, requirements, decisions
-  languages                   list available language adapters
-  languages new <id> --ext <ext> [--detect file,file]
-                              start an adapter for a new language: a compiling skeleton in
-                              scripts/lib/languages/<id>.ts, registered, plus the next steps
+  languages                   list available language adapters and where each comes from
+                              (project: .architect/languages/<id>/, user: ~/.architect-first/languages/<id>/,
+                               built-in: the skill's languages/<id>/; project wins over user over built-in)
+  languages new <id> --ext <ext> [--detect file,file] [--user | --builtin]
+                              start an adapter for a new language or framework: a skeleton adapter.ts
+                              in .architect/languages/<id>/ (default), ~/.architect-first/languages/<id>/
+                              (--user) or the skill itself (--builtin), plus the next steps
   validate                    check blueprint: schema, layers, cycles, cross-module refs
   approve [id...]             approve the given modules, or every draft module (prints which);
                               records approvedAt + a contract hash so verify can spot later changes
@@ -385,11 +389,12 @@ const commands: Record<string, () => Promise<void>> = {
       adapter = found[0]!;
     }
     bp.project.name = args[0] ?? root.split("/").pop() ?? "project";
-    bp.config = { ...bp.config, ...adapter.defaults, language: adapter.id, layers: bp.config.layers };
+    await Bun.write(join(dir, SCHEMA_FILE), Bun.file(SCHEMA_PATH));
+    bp.config = { ...bp.config, ...adapter.defaults, ...adapter.initConfig?.(root), language: adapter.id, layers: bp.config.layers };
     await saveBlueprint(root, bp);
     for (const f of ["requirements.md", "research.md", "decisions.md"])
       if (!existsSync(join(dir, f))) await Bun.write(join(dir, f), Bun.file(join(templates, f)));
-    out(`Created ${ARCH_DIR}/{blueprint.json,requirements.md,research.md,decisions.md} (language: ${adapter.id})`);
+    out(`Created ${ARCH_DIR}/{blueprint.json,${SCHEMA_FILE},requirements.md,research.md,decisions.md} (language: ${adapter.id})`);
   },
 
   async scan() {
@@ -586,33 +591,58 @@ const commands: Record<string, () => Promise<void>> = {
 
   async languages() {
     if (args[0] !== "new") {
-      for (const a of ADAPTERS) out(`${a.id.padEnd(14)} ${a.description}`);
+      for (const a of ADAPTERS) {
+        const o = adapterOrigin(a.id);
+        out(`${a.id.padEnd(20)} ${(o?.scope ?? "").padEnd(9)} ${a.description}`);
+        if (o && o.scope !== "built-in") out(`${"".padEnd(31)}${o.dir}`);
+        out(`${"".padEnd(31)}example blueprint: ${exampleBlueprint(a.id)}`);
+      }
       return;
     }
     const id = args[1];
     const ext = extOpt?.replace(/^\./, "");
-    if (!id || !ext) return fail("Usage: af languages new <id> --ext <file extension> [--detect go.mod,…]");
+    if (!id || !ext) return fail("Usage: af languages new <id> --ext <file extension> [--detect go.mod,…] [--user | --builtin]");
     if (!isAdapterId(id)) return fail(`"${id}" is not a valid adapter id: lowercase letters, digits and dashes (e.g. go, python-django)`);
-    if (findAdapter(id)) return fail(`An adapter "${id}" already exists`);
-    const dir = join(import.meta.dir, "lib", "languages");
-    const file = join(dir, `${id}.ts`);
+    const scope: AdapterScope = args.includes("--builtin") ? "built-in" : args.includes("--user") ? "user" : "project";
+    const root = rootOpt ?? findRoot() ?? process.cwd();
+    const dir = join(languagesDir(scope, root), id);
+    const file = join(dir, "adapter.ts");
     if (existsSync(file)) return fail(`${file} already exists`);
-    const index = join(dir, "index.ts");
-    const registered = registerAdapter(await Bun.file(index).text(), id);
-    if (!registered) return fail(`Could not find the ADAPTERS list in ${index}; register the adapter by hand`);
-    await Bun.write(file, renderAdapterSkeleton(id, ext, list(detectOpt)));
-    await Bun.write(index, registered);
-    const skill = join(import.meta.dir, "..");
-    const rel = (p: string) => relative(skill, p);
-    out(`Created ${rel(file)}: a compiling skeleton; every todo("…") member throws until you implement it.`);
-    out(`Registered it in ${rel(index)}. \`af languages\` lists it, \`af init --language ${id}\` works.`);
+    const existing = adapterOrigin(id);
+    if (existing && (scope === "built-in" || existing.scope === scope)) return fail(`An adapter "${id}" already exists (${existing.scope}: ${existing.dir})`);
+    if (scope === "built-in") {
+      const index = join(import.meta.dir, "lib", "languages", "index.ts");
+      const registered = registerAdapter(await Bun.file(index).text(), id);
+      if (!registered) return fail(`Could not find the BUILTIN list in ${index}; register the adapter by hand`);
+      await Bun.write(file, renderAdapterSkeleton(id, ext, list(detectOpt), { builtin: true, file: `skill/languages/${id}/adapter.ts` }));
+      await Bun.write(index, registered);
+      const skill = join(import.meta.dir, "..");
+      const rel = (p: string) => relative(skill, p);
+      out(`Created ${rel(file)}: a compiling skeleton; every todo("…") member throws until you implement it.`);
+      out(`Registered it in ${rel(index)}. \`af languages\` lists it, \`af init --language ${id}\` works.`);
+      out("");
+      out("Next:");
+      out(`1. Implement the todo("…") members, in the order the file header gives. Rules: languages/README.md; models: languages/rust, languages/typescript.`);
+      out(`2. Add languages/${id}/example.json: the to-do example with types and signatures in ${id} syntax.`);
+      out(`3. In the architect-first repo, add FIXTURES["${id}"] to test/conformance.test.ts and run \`bun test\` until it passes.`);
+      out(`4. Try it on a throwaway project: \`af init --language ${id}\`, a small blueprint, \`af scaffold\`, then \`af verify --run\` (set config.commands).`);
+      out("Until then the conformance tests fail for this adapter. That's expected: they are the checklist.");
+      return;
+    }
+    const shown = scope === "project" ? relative(root, file) : file;
+    await Bun.write(file, renderAdapterSkeleton(id, ext, list(detectOpt), { file: shown }));
+    out(`Created ${shown}: a skeleton adapter; every todo("…") member throws until you implement it.`);
+    out(
+      scope === "project"
+        ? `It belongs to this project (commit it). \`af languages\` lists it, \`af init --language ${id}\` works here.`
+        : `It's available in every project on this machine. \`af languages\` lists it, \`af init --language ${id}\` works.`,
+    );
     out("");
     out("Next:");
-    out(`1. Implement the todo("…") members, in the order the file header gives. Rules: ${rel(join(dir, "README.md"))}; models: rust.ts, typescript.ts.`);
-    out(`2. Add templates/blueprint.example.${id}.json: the to-do example with types and signatures in ${id} syntax.`);
-    out(`3. In the architect-first repo, add FIXTURES["${id}"] to test/conformance.test.ts and run \`bun test\` until it passes.`);
-    out(`4. Try it on a throwaway project: \`af init --language ${id}\`, a small blueprint, \`af scaffold\`, then \`af verify --run\` (set config.commands).`);
-    out("Until then the conformance tests fail for this adapter. That's expected: they are the checklist.");
+    out(`1. Implement the todo("…") members, in the order the file header gives. Import helpers from "architect-first".`);
+    out(`   For a framework variant, extend a built-in adapter instead: \`export default { ...typescript, id: "${id}", … }\`.`);
+    out(`2. Optionally add ${join(dirname(shown), "example.json")}: a small example blueprint in ${id} syntax.`);
+    out(`3. Try it: \`af init --language ${id}\`, a small blueprint, \`af scaffold\`, then \`af verify --run\` (set config.commands).`);
   },
 
   async validate() {
@@ -772,6 +802,13 @@ const commands: Record<string, () => Promise<void>> = {
           out(`- flows (${path}): appended ${add.map((fl) => fl.id).join(", ")}`);
         }
       }
+    }
+    // after generation succeeded: the schema copy follows the skill's version; editors and Claude read it next to the blueprint
+    const schemaState = await writeIfChanged(join(root, ARCH_DIR, SCHEMA_FILE), await Bun.file(SCHEMA_PATH).text(), dry);
+    if (schemaState !== "unchanged") out(`- ${ARCH_DIR}/${SCHEMA_FILE}: ${schemaState}`);
+    if (!bp.$schema && !dry) {
+      await saveBlueprint(root, { $schema: `./${SCHEMA_FILE}`, ...bp });
+      out(`- ${ARCH_DIR}/${BLUEPRINT_FILE}: "$schema" added`);
     }
     if (dry) out("(dry run — nothing written)");
   },
@@ -1212,6 +1249,8 @@ if (!cmd || cmd === "help" || cmd === "--help" || !commands[cmd]) {
   out(HELP);
   process.exit(cmd && cmd !== "help" && cmd !== "--help" ? 1 : 0);
 }
+for (const p of await loadAdapters(rootOpt ?? findRoot() ?? process.cwd()))
+  console.error(`Skipped language adapter ${p.file}: ${p.error}`);
 try {
   await commands[cmd]!();
 } catch (e) {

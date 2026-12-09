@@ -6,8 +6,11 @@
 import { describe, test, expect } from "bun:test";
 import { extname } from "node:path";
 import { STUB_MARKER, moduleDirName, toSnake, type Config } from "../skill/scripts/lib/blueprint";
-import { ADAPTERS } from "../skill/scripts/lib/languages";
+import { ADAPTERS, loadAdapters } from "../skill/scripts/lib/languages";
 import { mod, project } from "./helpers";
+
+// built-ins plus the example user adapters in examples/languages (helpers points ARCHITECT_FIRST_HOME there)
+expect(await loadAdapters()).toEqual([]);
 
 type Fixture = {
   /** a source line importing `name` from module directory `dir`, optionally from one of its files (`sub`, no extension) */
@@ -59,6 +62,16 @@ const FIXTURES: Record<string, Fixture> = {
     removeSig: "(id: &TaskId)",
     reopenSig: "(task: &Task) -> Task",
   },
+  kotlin: {
+    importLine: (dir, sub, name) => `import com.example.app.${dir}.${sub ? `${sub}.` : ""}${name}\n`,
+    externalImport: "import java.io.File\n",
+    implementedLine: 'error("done")',
+    sideEffectFile: "fun t() = System.currentTimeMillis()\n",
+    extraTestFile: "ExtraTest.kt",
+    name: (n) => n,
+    removeSig: "(id: TaskId)",
+    reopenSig: "(task: Task): Task",
+  },
 };
 
 for (const lang of ADAPTERS) {
@@ -68,8 +81,13 @@ for (const lang of ADAPTERS) {
     const ext = extname(n.impl);
     const base = (f: string) => f.slice(0, -extname(f).length);
     const dir = (mid: string) => moduleDirName(lang.defaults as Config, mid);
-    const file = (mid: string, f: keyof typeof n) => `src/${dir(mid)}/${n[f]}`;
-    const helperName = (mid: string) => `src/${dir(mid)}/helper${ext}`;
+    const src = lang.defaults.srcRoot ?? "src";
+    const moduleDir = (mid: string, f?: keyof typeof n) => {
+      const d = `${src}/${dir(mid)}`;
+      return f === "test" || f === "testing" ? (lang.testDir?.(d) ?? d) : d;
+    };
+    const file = (mid: string, f: keyof typeof n) => `${moduleDir(mid, f)}/${n[f]}`;
+    const helperName = (mid: string) => `${src}/${dir(mid)}/helper${ext}`;
 
     test("has a conformance fixture", () => {
       expect(fx, `add FIXTURES["${lang.id}"] in test/conformance.test.ts`).toBeDefined();
@@ -125,26 +143,26 @@ for (const lang of ADAPTERS) {
       const p = await project(lang.id);
       p.af("scaffold");
       await p.write(helperName("todo-list"), fx.importLine(dir("events"), null, fx.name("createEvents")));
-      await p.write(`src/${dir("todo-list")}/other${ext}`, fx.importLine(dir("clock"), base(n.testing), fx.name("fakeClock")));
+      await p.write(`${src}/${dir("todo-list")}/other${ext}`, fx.importLine(dir("clock"), base(n.testing), fx.name("fakeClock")));
       // allowed: types/errors from a service's contract, fakes from a test file, factories in the composition root
-      await p.write(`src/${dir("todo-list")}/${fx.extraTestFile}`, fx.importLine(dir("clock"), base(n.testing), fx.name("fakeClock")));
+      await p.write(`${src}/${dir("todo-list")}/${fx.extraTestFile}`, fx.importLine(dir("clock"), base(n.testing), fx.name("fakeClock")));
       const v = p.af("verify");
       expect(v.code).toBe(1);
       expect(v.out).toContain("[todo-list] imports service [events] directly; receive it via deps");
       expect(v.out).toContain("imports [clock]'s test doubles outside a test");
       expect(v.out).not.toContain(fx.extraTestFile);
-      expect(v.out).not.toContain("src/app/");
+      expect(v.out).not.toContain(`${src}/app/`);
     });
 
     test("verify warns about hidden dependencies outside infrastructure", async () => {
       const p = await project(lang.id);
       p.af("scaffold");
-      await p.write(`src/${dir("todo-list")}/time${ext}`, fx.sideEffectFile);
-      await p.write(`src/${dir("clock")}/sys${ext}`, fx.sideEffectFile); // infrastructure: fine
+      await p.write(`${src}/${dir("todo-list")}/time${ext}`, fx.sideEffectFile);
+      await p.write(`${src}/${dir("clock")}/sys${ext}`, fx.sideEffectFile); // infrastructure: fine
       const v = p.af("verify").out;
-      expect(v).toContain(`src/${dir("todo-list")}/time`);
+      expect(v).toContain(`${src}/${dir("todo-list")}/time`);
       expect(v).toContain("inject a clock");
-      expect(v).not.toContain(`src/${dir("clock")}/sys`);
+      expect(v).not.toContain(`${src}/${dir("clock")}/sys`);
     });
 
     test("verify detects boundary violations and orphans", async () => {
@@ -152,7 +170,7 @@ for (const lang of ADAPTERS) {
       p.af("scaffold");
       await p.write(helperName("todo-list"), fx.importLine(dir("task"), base(n.impl), fx.name("newTask")));
       await p.write(helperName("task"), fx.importLine(dir("todo-list"), null, fx.name("createTodoList")));
-      await p.write(`src/stray${ext}`, fx.externalImport);
+      await p.write(`${src}/stray${ext}`, fx.externalImport);
       const v = p.af("verify");
       expect(v.code).toBe(1);
       expect(v.out).toContain("reaches into [task] internals");

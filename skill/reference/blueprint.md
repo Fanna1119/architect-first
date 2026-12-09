@@ -1,11 +1,13 @@
 # blueprint.json reference
 
+The machine-readable version of this reference is `.architect/blueprint.schema.json`, a JSON Schema with a description on every field. `af validate` checks the blueprint against it.
+
 ```jsonc
 {
   "version": 1,
   "project": { "name": "todo-app", "summary": "one line" },
   "config": {
-    "language": "typescript",            // adapter id: `af languages` (typescript, rust)
+    "language": "typescript",            // adapter id: `af languages` (built-in: typescript, rust; plus project/user adapters)
     "srcRoot": "src",
     "testFramework": "bun",              // bun | vitest | jest
     "importExtension": "",               // "" (bundler) | ".js" (Node ESM) | ".ts"
@@ -99,7 +101,7 @@ Generated test doubles: `fake<X>(overrides)` for services and ports, and `fake<X
 
 ## Rust syntax (`"language": "rust"`)
 
-Signatures, definitions and payloads are written in Rust. Use snake_case for API names and PascalCase for types. The full worked example is `templates/blueprint.example.rust.json`.
+Signatures, definitions and payloads are written in Rust. Use snake_case for API names and PascalCase for types. The full worked example is `languages/rust/example.json`.
 
 | Field | Rust form | Generates |
 |---|---|---|

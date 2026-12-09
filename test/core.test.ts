@@ -2,9 +2,9 @@ import { test, expect } from "bun:test";
 import { join } from "node:path";
 import type { Blueprint } from "../skill/scripts/lib/blueprint";
 import { validate } from "../skill/scripts/lib/project";
-import { ROOT, mod, project } from "./helpers";
+import { ROOT, mod, project, afEnv } from "./helpers";
 
-const example = async () => (await Bun.file(join(ROOT, "skill/templates/blueprint.example.json")).json()) as Blueprint;
+const example = async () => (await Bun.file(join(ROOT, "skill/languages/typescript/example.json")).json()) as Blueprint;
 
 test("validate catches structural errors", async () => {
   const bp = await example();
@@ -85,7 +85,7 @@ test("init detects the language from marker files and refuses to guess", async (
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const run = (dir: string, ...a: string[]) => {
-    const r = Bun.spawnSync(["bun", join(ROOT, "skill/scripts/af.ts"), "init", "x", ...a], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(["bun", join(ROOT, "skill/scripts/af.ts"), "init", "x", ...a], { cwd: dir, env: afEnv, stdout: "pipe", stderr: "pipe" });
     return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
   };
   const empty = mkdtempSync(join(tmpdir(), "af-detect-"));

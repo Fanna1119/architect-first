@@ -14,6 +14,8 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
+    // project/user language adapters import from "architect-first" (served by af at runtime)
+    "paths": { "architect-first": ["./skill/scripts/lib/languages/kit.ts"] },
 
     // Best practices
     "strict": true,

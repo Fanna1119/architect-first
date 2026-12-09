@@ -42,6 +42,16 @@ export interface LanguageAdapter {
   /** Merged into `config` by `af init --language <id>` */
   defaults: Partial<Config>;
 
+  /** Optional: config read from the project by `af init` (e.g. the Gradle namespace), over `defaults` */
+  initConfig?(root: string): Partial<Config>;
+  /**
+   * Optional: where a module's tests and fakes live when not beside its sources, mapping a source
+   * directory to its test directory (Gradle: src/main/… → src/test/…).
+   */
+  testDir?(dir: string): string;
+  /** Optional: does approved library `library` provide this import? For ecosystems where names differ (Maven) */
+  providesImport?(library: string, spec: string): boolean;
+
   // ── Files ─────────────────────────────────────────────────────────────
   /** File names created inside each module directory */
   fileNames: ModuleFileNames;

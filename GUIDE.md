@@ -37,7 +37,16 @@ A short, step-by-step guide. You talk to Claude; Claude runs the `af` script. Yo
 2. Delete `src/lib.rs`: `rm src/lib.rs`. The skill generates this file. If you keep your own version, scaffold leaves it alone and prints the `pub mod` lines you need to add.
 3. Open Claude Code in that folder.
 
-> Claude picks the language from these files: `tsconfig.json`/`package.json` means TypeScript, `Cargo.toml` means Rust. If it finds both or neither, it asks you.
+### Other languages and frameworks
+
+TypeScript and Rust are built in. For anything else (Kotlin, Python, a framework's own folder layout) you use an adapter that lives outside the skill:
+
+- in the project, at `.architect/languages/<id>/`, committed so your team gets it too
+- or in your own folder, `~/.architect-first/languages/<id>/`, for all your projects
+
+Ask Claude for `/architect-first new-language <id>` and it builds one with you. Kotlin for Android is ready as an example: copy `examples/languages/kotlin` from the architect-first repo to `~/.architect-first/languages/`, create the app in Android Studio, and open Claude Code in the project folder.
+
+> Claude picks the language from these files: `tsconfig.json`/`package.json` means TypeScript, `Cargo.toml` means Rust, and any adapter you added can name its own (Kotlin: `settings.gradle(.kts)`/`build.gradle(.kts)`). If it finds both or neither, it asks you.
 
 ---
 
@@ -80,6 +89,7 @@ These steps are the same for both languages. Each one ends with you approving so
    The script generates everything from the blueprint: the contracts, empty stubs, fakes for testing, the wiring (composition root), and a pending test for every behaviour.
    - TypeScript: `src/<module>/contract.ts`, `impl.ts`, `index.ts`, `*.test.ts`
    - Rust: `src/<module>/contract.rs`, `imp.rs`, `mod.rs`, `tests.rs`, `testing.rs`, plus `src/lib.rs`
+   - Kotlin (example adapter): `Contract.kt`, `Impl.kt`, `Module.kt` in `src/main`; `ContractTest.kt`, `Fakes.kt` in `src/test`
 
    The project compiles now, even though nothing is implemented yet.
 
@@ -183,4 +193,4 @@ $AF docs                   # writes .architect/ARCHITECTURE.md
    - Install the approved packages with `bun add <pkg>`.
    - Pending tests are `test.todo(...)`; stubs throw `NOT_IMPLEMENTED`.
 7. **Your language isn't supported?** Run `/architect-first new-language <id>` (e.g. `go`) in your own clone of the skill. Claude agrees the conventions with you, generates an adapter skeleton (`af languages new`), and fills it in until the built-in test suite passes. Library research (`af libs`) covers npm, Cargo, PyPI, Go, Maven, NuGet and RubyGems through deps.dev, plus any GitHub repository (`--registry git`, e.g. Swift packages).
-8. **Want an example?** See `skill/templates/blueprint.example.json` (TS) and `skill/templates/blueprint.example.rust.json` (Rust). Both are a tiny to-do app.
+8. **Want an example?** See `skill/languages/typescript/example.json` (TS) and `skill/languages/rust/example.json` (Rust). Both are a tiny to-do app.

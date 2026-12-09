@@ -1,8 +1,8 @@
 /** Iterating on an existing blueprint: subscriptions, flows, reopen/approve, edit commands, test-import rules. */
 import { describe, test, expect } from "bun:test";
-import { rust, cargoDependencies } from "../skill/scripts/lib/languages/rust";
+import { rust, cargoDependencies } from "../skill/languages/rust/adapter";
 import { validate } from "../skill/scripts/lib/project";
-import { mod, project } from "./helpers";
+import { mod, project, afEnv } from "./helpers";
 
 describe("rust import scanner", () => {
   test("primitive-type paths are not packages", () => {
@@ -303,13 +303,16 @@ describe("progress", () => {
 describe("af languages new", () => {
   const { registerAdapter, renderAdapterSkeleton } = require("../skill/scripts/lib/languages/skeleton") as typeof import("../skill/scripts/lib/languages/skeleton");
 
-  test("registerAdapter adds the import and the ADAPTERS entry", () => {
-    const index = `import type { X } from "./types";\nimport { rust } from "./rust";\nimport { typescript } from "./typescript";\n\nexport const ADAPTERS: readonly LanguageAdapter[] = [typescript, rust];\n`;
+  test("registerAdapter adds the import and the BUILTIN entry", () => {
+    const head = `import type { X } from "./types";\nimport { rust } from "../../../languages/rust/adapter";\nimport { typescript } from "../../../languages/typescript/adapter";\n`;
+    const index = `${head}\nconst BUILTIN: readonly LanguageAdapter[] = [typescript, rust];\n`;
     expect(registerAdapter(index, "python-django")).toBe(
-      `import type { X } from "./types";\nimport { rust } from "./rust";\nimport { typescript } from "./typescript";\nimport { pythonDjango } from "./python-django";\n\nexport const ADAPTERS: readonly LanguageAdapter[] = [typescript, rust, pythonDjango];\n`,
+      `${head}import { pythonDjango } from "../../../languages/python-django/adapter";\n\nconst BUILTIN: readonly LanguageAdapter[] = [typescript, rust, pythonDjango];\n`,
     );
     expect(registerAdapter("nothing here", "go")).toBeNull();
     expect(renderAdapterSkeleton("go", "go", ["go.mod"])).toContain('detect: ["go.mod"]');
+    expect(renderAdapterSkeleton("go", "go", [])).toContain('from "architect-first"');
+    expect(renderAdapterSkeleton("go", "go", [], { builtin: true })).toContain('from "../../scripts/lib/blueprint"');
   });
 
   test("creates a compiling, registered skeleton that fails with a clear message until implemented", async () => {
@@ -322,17 +325,17 @@ describe("af languages new", () => {
     cpSync(join(repo, "tsconfig.json"), join(copy, "tsconfig.json"));
     symlinkSync(join(repo, "node_modules"), join(copy, "node_modules"));
     const af = (cwd: string, ...a: string[]) => {
-      const r = Bun.spawnSync(["bun", join(copy, "skill/scripts/af.ts"), ...a], { cwd, stdout: "pipe", stderr: "pipe" });
+      const r = Bun.spawnSync(["bun", join(copy, "skill/scripts/af.ts"), ...a], { cwd, env: afEnv, stdout: "pipe", stderr: "pipe" });
       return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
     };
 
-    const created = af(copy, "languages", "new", "go", "--ext", ".go", "--detect", "go.mod");
+    const created = af(copy, "languages", "new", "go", "--ext", ".go", "--detect", "go.mod", "--builtin");
     expect(created.code).toBe(0);
-    expect(created.out).toContain("Created scripts/lib/languages/go.ts");
+    expect(created.out).toContain("Created languages/go/adapter.ts");
     expect(created.out).toContain('FIXTURES["go"]');
-    expect(af(copy, "languages", "new", "go", "--ext", "go").out).toContain('adapter "go" already exists');
+    expect(af(copy, "languages", "new", "go", "--ext", "go", "--builtin").out).toContain("already exists");
     expect(af(copy, "languages", "new", "Go!", "--ext", "go").code).toBe(1);
-    expect(af(copy, "languages").out).toMatch(/^go +go \(adapter in progress\)/m);
+    expect(af(copy, "languages").out).toMatch(/^go +built-in +go \(adapter in progress\)/m);
 
     const tsc = Bun.spawnSync(["bunx", "tsc", "--noEmit", "-p", copy], { cwd: copy, stdout: "pipe", stderr: "pipe" });
     expect(tsc.stdout.toString()).toBe("");
@@ -342,11 +345,11 @@ describe("af languages new", () => {
     await Bun.write(join(proj, "go.mod"), "module x\n");
     expect(af(proj, "init", "demo").out).toContain("(language: go)");
     const bp = await Bun.file(join(proj, ".architect/blueprint.json")).json();
-    const example = await Bun.file(join(repo, "skill/templates/blueprint.example.json")).json();
+    const example = await Bun.file(join(repo, "skill/languages/typescript/example.json")).json();
     await Bun.write(join(proj, ".architect/blueprint.json"), JSON.stringify({ ...example, config: bp.config }, null, 2));
     const scaffold = af(proj, "scaffold");
     expect(scaffold.code).toBe(1);
-    expect(scaffold.out.trim()).toBe("The go adapter is a skeleton: implement renderContract in skill/scripts/lib/languages/go.ts");
+    expect(scaffold.out.trim()).toBe("The go adapter is a skeleton: implement renderContract in skill/languages/go/adapter.ts");
 
     // no registry: lookups explain themselves, add records without evidence
     expect(af(proj, "libs", "check", "x").out).toContain("af libs can't look up go packages");
@@ -376,7 +379,7 @@ describe("af scan (refactor input)", () => {
     return dir;
   };
   const af = (cwd: string, ...a: string[]) => {
-    const r = Bun.spawnSync(["bun", require("node:path").join(import.meta.dir, "../skill/scripts/af.ts"), ...a], { cwd, stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(["bun", require("node:path").join(import.meta.dir, "../skill/scripts/af.ts"), ...a], { cwd, env: afEnv, stdout: "pipe", stderr: "pipe" });
     return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
   };
 

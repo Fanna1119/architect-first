@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { type Blueprint, type Module, apiOf, camel, getModule, hasApi, injectedDeps, kindOf, normPkg, pascal } from "../blueprint";
+import { type Blueprint, type Module, apiOf, camel, getModule, hasApi, injectedDeps, kindOf, normPkg, pascal } from "../../scripts/lib/blueprint";
 import {
   ES_ENTRYPOINTS,
   ES_SIDE_EFFECTS,
@@ -32,8 +32,8 @@ import {
   serviceStubMember,
   stubThrow,
   validateSignatures,
-} from "./es-common";
-import type { LanguageAdapter } from "./types";
+} from "./common";
+import type { LanguageAdapter } from "../../scripts/lib/languages/types";
 
 const EXT = "";
 

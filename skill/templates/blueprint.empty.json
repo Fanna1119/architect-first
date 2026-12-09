@@ -1,4 +1,5 @@
 {
+  "$schema": "./blueprint.schema.json",
   "version": 1,
   "project": {
     "name": "",

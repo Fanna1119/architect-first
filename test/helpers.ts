@@ -5,11 +5,18 @@ import type { Blueprint } from "../skill/scripts/lib/blueprint";
 
 export const ROOT = join(import.meta.dir, "..");
 const AF = join(ROOT, "skill/scripts/af.ts");
+/**
+ * Stands in for ~/.architect-first in every af run, so tests never see the machine's own adapters.
+ * Its languages/ holds the example user adapters (kotlin, typescript-feature).
+ */
+export const USER_HOME = join(ROOT, "examples");
+process.env.ARCHITECT_FIRST_HOME = USER_HOME;
+/** Environment for spawning af (Bun.spawn doesn't see later changes to process.env) */
+export const afEnv = { ...process.env, ARCHITECT_FIRST_HOME: USER_HOME };
 /** The language's own example blueprint if there is one (signatures are in the target language's syntax) */
-export const exampleFor = (language: string) => {
-  const specific = join(ROOT, `skill/templates/blueprint.example.${language}.json`);
-  return existsSync(specific) ? specific : join(ROOT, "skill/templates/blueprint.example.json");
-};
+export const exampleFor = (language: string) =>
+  [join(ROOT, "skill/languages", language, "example.json"), join(USER_HOME, "languages", language, "example.json")].find((f) => existsSync(f)) ??
+  join(ROOT, "skill/languages/typescript/example.json");
 
 /** A throwaway project directory with the example blueprint in the given language */
 export async function project(language = "typescript") {
@@ -18,7 +25,7 @@ export async function project(language = "typescript") {
   const p = {
     dir,
     af(...args: string[]) {
-      const r = Bun.spawnSync(["bun", AF, ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      const r = Bun.spawnSync(["bun", AF, ...args], { cwd: dir, stdout: "pipe", stderr: "pipe", env: afEnv });
       return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
     },
     tsc() {

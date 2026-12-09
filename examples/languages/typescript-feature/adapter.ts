@@ -17,9 +17,9 @@
  * module and may call the composition root. Other modules import only `contract`
  * (or a library's index); the composition root imports factories from `service`.
  */
-import { type Blueprint, type Module, kindOf } from "../blueprint";
-import { typescript } from "./typescript";
-import type { LanguageAdapter } from "./types";
+import { type Blueprint, type Module, kindOf } from "architect-first";
+import { typescript } from "architect-first";
+import type { LanguageAdapter } from "architect-first";
 
 const IMPL = "service";
 
@@ -60,3 +60,5 @@ export const typescriptFeature: LanguageAdapter = {
     "Layout: implement in service.ts; tests in __tests__/service.test.ts. If index.ts holds framework entry points (server functions), it is not part of this module: keep it thin and call the composition root from there.",
   ],
 };
+
+export default typescriptFeature;

@@ -342,9 +342,11 @@ The human-readable view, `.architect/ARCHITECTURE.md`, is *generated* from it (`
 | **design** | `id`, `layer`, `kind`, `responsibility`, `dependsOn`, `status: "draft"` |
 | **specify** | `types`, `errors`, `api`, `events`, `invariants`, and `openQuestions` resolved |
 
-> **About the example:** `skill/templates/blueprint.example.json` (and its Rust twin `blueprint.example.rust.json`) contains a minimal to-do app (`events` → `task` → `todo-list`). It is only a **reference example**: it shows the *shape* of a good blueprint, and it is the fixture the tests use. It is never copied into your projects, and the skill tells Claude not to reuse its modules or names.
+> **About the example:** `skill/languages/typescript/example.json` (and its Rust twin `skill/languages/rust/example.json`) contains a minimal to-do app (`events` → `task` → `todo-list`). It is only a **reference example**: it shows the *shape* of a good blueprint, and it is the fixture the tests use. It is never copied into your projects, and the skill tells Claude not to reuse its modules or names.
 
 ### Structure
+
+The blueprint has a JSON Schema, [`blueprint.schema.json`](skill/templates/blueprint.schema.json), with a description on every field. `af init` and `af scaffold` copy it to `.architect/`, and the blueprint points to it with `"$schema"`, so editors such as VS Code give completion, hover docs and validation as you type. Claude uses it as a compact field reference. `af validate` checks against it too: wrong types and values are errors, and unknown fields are warnings (`modules[todo-list]: unknown field "dependOn" is ignored (did you mean "dependsOn"?)`), because a misspelled field would otherwise be silently ignored.
 
 A blueprint has three parts. The examples below use a simple **to-do app** because everyone knows what one does. In your project, the modules come from your own requirements.
 
@@ -358,7 +360,7 @@ A blueprint has three parts. The examples below use a simple **to-do app** becau
 
 ```jsonc
 "config": {
-  "language": "typescript",        // language adapter: typescript | rust (see "Languages")
+  "language": "typescript",        // language adapter: typescript | rust | a project/user adapter (see "Languages")
   "srcRoot": "src",                // module folders go here: src/<module-id>/
   "testFramework": "bun",          // bun | vitest | jest — affects generated test imports
   "importExtension": "",           // "" (bundler), ".js" (Node ESM), ".ts"
@@ -608,6 +610,7 @@ A stage with nothing to count (say, a project without flows) is left out and the
 .architect/
   requirements.md     goal, scope, out-of-scope, constraints, flows, open questions
   blueprint.json      architecture + contracts (source of truth)
+  blueprint.schema.json  its JSON Schema, for editors and validation (copied from the skill)
   decisions.md        append-only log of contract/architecture changes
   ARCHITECTURE.md     generated human-readable view — don't edit
   review.json         review findings (af review); REVIEW.md is the generated report
@@ -714,7 +717,7 @@ All language-specific behavior lives in **language adapters**, selected by `conf
 af init my-app --language rust    # then: cargo init --lib (keep Cargo.toml; af generates src/lib.rs)
 ```
 
-The blueprint is the same for every language. Only the syntax of `signature`, `definition` and `payload` changes, so it matches the target language. See [`templates/blueprint.example.rust.json`](skill/templates/blueprint.example.rust.json) and the Rust section of [`reference/blueprint.md`](skill/reference/blueprint.md).
+The blueprint is the same for every language. Only the syntax of `signature`, `definition` and `payload` changes, so it matches the target language. See [`languages/rust/example.json`](skill/languages/rust/example.json) and the Rust section of [`reference/blueprint.md`](skill/reference/blueprint.md).
 
 What changes for Rust:
 - Pending tests are `#[ignore = "todo"]`.
@@ -723,19 +726,37 @@ What changes for Rust:
 - Composition is `compose_app(AppOverrides { clock: Some(…), ..Default::default() })`.
 - Rust has no `Pick` for traits, so `uses` is enforced in tests: the fakes in `fake_<x>_deps()` panic with "not in its uses" when an unlisted member is called.
 
+### Where adapters live
+
+Each adapter is a folder with an `adapter.ts` and, optionally, an `example.json` (the to-do example in that language) and a `README.md`. `af` looks in three places, most specific first:
+
+| Scope | Folder | For |
+|---|---|---|
+| project | `.architect/languages/<id>/` | one project's framework or layout; committed, so the team shares it |
+| user | `~/.architect-first/languages/<id>/` | your own adapters, in every project on this machine (`$ARCHITECT_FIRST_HOME` moves the folder) |
+| built-in | `skill/languages/<id>/` | `typescript` and `rust` |
+
+An adapter in a more specific place replaces one with the same id. `af languages` lists every adapter with where it comes from. Because project and user adapters sit outside the skill, plugin updates never overwrite them, and one project's framework never shows up in another.
+
+Two example user adapters are in [`examples/languages/`](examples/languages/): **Kotlin** for Android/JVM, and **typescript-feature**, a feature-folder layout for TanStack Start or Next.js. Copy one to use it:
+
+```sh
+mkdir -p ~/.architect-first/languages && cp -R examples/languages/kotlin ~/.architect-first/languages/
+```
+
 ### Adding a language or framework
 
-Each adapter is one file implementing the `LanguageAdapter` interface. The quickest start is `/architect-first new-language <id>`: Claude builds the adapter step by step (`skill/phases/new-language.md`). By hand:
+Each adapter implements the `LanguageAdapter` interface. The quickest start is `/architect-first new-language <id>`: Claude asks where it should live and builds the adapter step by step (`skill/phases/new-language.md`). By hand:
 
-1. Run `af languages new <id> --ext <ext> [--detect go.mod]`. It writes a compiling skeleton to `skill/scripts/lib/languages/<id>.ts` and registers it in `index.ts`. Every language-specific member throws `implement <member>` until you write it.
-2. Implement the members, and add `skill/templates/blueprint.example.<id>.json` (the to-do example in your language's syntax).
-3. Add a small fixture (import syntax, a side-effect line, naming) to `test/conformance.test.ts` and run `bun test`. The full conformance suite (scaffold, verify, status, drift, boundaries, contract growth, `next`) then runs against your adapter automatically.
+1. Run `af languages new <id> --ext <ext> [--detect go.mod]`. It writes a skeleton to `.architect/languages/<id>/adapter.ts`; add `--user` for `~/.architect-first/languages/` or `--builtin` to add it to the skill. Every language-specific member throws `implement <member>` until you write it. Project and user adapters import helpers from `"architect-first"`, which `af` provides, so they don't depend on where the skill is installed.
+2. Implement the members, and optionally add `example.json` next to the adapter (the to-do example in your language's syntax).
+3. Try it: `af init --language <id>`, `af scaffold`, then the language's typecheck. For a built-in adapter, also add a small fixture (import syntax, a side-effect line, naming) to `test/conformance.test.ts` and run `bun test`: the full conformance suite (scaffold, verify, status, drift, boundaries, contract growth, `next`) then runs against it.
 
 `af libs` looks packages up on deps.dev. Set the adapter's `registry` to its package system: `npm`, `cargo`, `pypi`, `go`, `maven`, `nuget` or `rubygems`, or `git` when packages are identified by their repository (Swift). For other ecosystems, leave it out: research packages by hand (evidence in `research.md`), and `af libs add` records them without evidence.
 
-Frameworks can either be an option on an existing adapter (as `testFramework` is for TypeScript), or a derived adapter that spreads a base one and overrides a few methods, e.g. `{ ...typescript, id: "typescript-nestjs", renderImpl… }`.
+Frameworks can either be an option on an existing adapter (as `testFramework` is for TypeScript), or a derived adapter that spreads a base one and overrides a few members, e.g. `export default { ...typescript, id: "typescript-nestjs", renderImpl… }`. That's usually a project adapter of a few dozen lines.
 
-The full guide, covering the interface, the rules every adapter must follow and a Python sketch, is in [`skill/scripts/lib/languages/README.md`](skill/scripts/lib/languages/README.md).
+The full guide, covering the interface, the rules every adapter must follow and a Python sketch, is in [`skill/languages/README.md`](skill/languages/README.md).
 
 ---
 
@@ -763,16 +784,23 @@ skill/                      the skill (symlinked into ~/.claude/skills/)
     inspect.ts              status, contract drift, import boundaries
     libs.ts                 library research: deps.dev evidence, npm/crates + GitHub search, policy verdicts
     scan.ts                 af scan: facts about an existing codebase for a refactor
+    schema.ts               checks the blueprint against templates/blueprint.schema.json (no dependencies)
     review.ts               af review: change detection, review context, static checks, findings store
     qa.ts                   af qa: handoff sources, scenario store, automation checks, the QA.md report
-    languages/              language adapters + registry + guide (README.md)
-  templates/                empty blueprint, requirements/decisions templates, worked example
+    languages/              adapter registry and loader (project/user/built-in), kit, types, skeleton
+  languages/<id>/           built-in adapters (typescript, rust): adapter.ts + example.json; guide in README.md
+  templates/                empty blueprint, JSON Schema, requirements/research/decisions templates
+examples/languages/         example user adapters (kotlin, typescript-feature); the tests load them as ~/.architect-first
 test/
   core.test.ts              language-independent behavior (validation, gates, context)
   conformance.test.ts       runs against every registered adapter
   typecheck.test.ts         generated TS compiles; contract gaps are compile errors
   libs.test.ts              library verdicts, package detection, third-party import enforcement (offline)
   rust.test.ts              generated crate passes cargo check/test; gaps are compile errors (skipped without cargo)
+  schema.test.ts            the templates conform to the schema; typos and wrong types are reported
+  local-adapters.test.ts    project and user adapters: languages new, extending a built-in, precedence, broken files
+  kotlin.test.ts            example kotlin adapter: generated code compiles with kotlinc (skipped without it); Android namespace
+  feature-layout.test.ts    example typescript-feature adapter: entry points, nested modules, composition imports
   iteration.test.ts         subscriptions, flows, reopen/approve, edit commands, test-import and Rust scanner rules
   review.test.ts            af review: change detection, static checks, findings lifecycle
   qa.test.ts                af qa: sources, todo detection per adapter, automation checks, results
@@ -788,7 +816,7 @@ bun run af help     # run the CLI locally
 
 ## Limitations
 
-- Adapters ship for **TypeScript** and **Rust**. Other languages need an adapter (see [Languages](#languages)). The phases and blueprint already work for any language.
+- Adapters ship for **TypeScript** and **Rust**, with Kotlin as an example user adapter. Other languages need an adapter (see [Languages](#languages)). The phases and blueprint already work for any language.
 - Rust: one crate with flat module folders (no custom `path`). For workspaces, use one blueprint per crate.
 - Generated TypeScript stubs have no parameters (`create: async () => {…}`). The type system accepts this, and the implementer adds the parameters when writing the body.
 - Boundary checks cover relative imports and configured aliases (TypeScript) and `crate::`/`super::` paths (Rust). Package imports aren't restricted.
