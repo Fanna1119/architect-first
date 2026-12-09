@@ -1,8 +1,8 @@
 # Phase 2 — Design
 
-Goal: a module map in `blueprint.json`, giving each module an `id`, `layer`, `kind`, `responsibility`, `dependsOn` and `status: "draft"`, plus `implements` and `bindings` where ports are involved. **No types or API yet.**
+Goal: a module map in `blueprint.json`, giving each module an `id`, `layer`, `kind`, `responsibility`, `dependsOn` and `status: "draft"`, plus `implements` and `bindings` where ports are involved. Types and APIs come in `specify`, once the user has agreed on the map, because changing a map is cheap and changing contracts isn't.
 
-Read `reference/blueprint.md` (fields and layering rules), `.architect/requirements.md` and the decisions in `.architect/research.md`. Nothing else.
+The inputs are `reference/blueprint.md` (fields and layering rules), `.architect/requirements.md` and the decisions in `.architect/research.md`.
 
 ## How to decompose
 
@@ -24,15 +24,14 @@ For each module, check:
 - **Use the research decisions.** A capability decided as "library" is not a module you build. It's a package that some module lists in `packages`. I/O libraries live only in the `app` module that implements the matching port (e.g. `mailer-resend` with `packages: ["resend"]`). Once the modules exist, run `$AF libs add <pkg> --purpose "…" --modules <ids>`. If the design needs a generic capability that research didn't cover, run the research phase for it first.
 - Keep it to roughly **3–12 modules** for the first slice. Merging later is cheaper than maintaining many tiny modules.
 
-## Steps
+## Done when
 
-1. Add the module objects to `blueprint.json` (no `types`/`api` yet).
-2. Run `$AF validate` and fix every error.
-3. Run `$AF graph`.
-4. Put unresolved design points in each module's `openQuestions`.
+- Every module of the first slice is in `blueprint.json`, without `types`/`api` yet.
+- `$AF validate` shows no errors.
+- Unresolved design points are in each module's `openQuestions`.
 
-Use the edit commands instead of hand-editing JSON: `$AF module add <id> --layer L --resp "…" [--kind K] [--deps a,b]`, `$AF dep add <module> <dep…>`. They validate before saving and keep the file's formatting. Changing an approved module needs `$AF reopen <id> --reason "…"` first.
+`$AF module add <id> --layer L --resp "…" [--kind K] [--deps a,b]` and `$AF dep add <module> <dep…>` validate before saving and keep the file's formatting. Changing an approved module needs `$AF reopen <id> --reason "…"` first, so the change is logged.
 
-**Gate:** show the user the `af graph` output plus one line of responsibility per module, and list any open questions. Wait for approval of the module map before continuing to `specify`. Include the research outcome if it had no gate of its own ("research: no new libraries").
+**Gate:** show the user the `af graph` output plus one line of responsibility per module, and list any open questions. Continue to `specify` once they approve the module map. Include the research outcome if it had no gate of its own ("research: no new libraries").
 
-**Small iterations: one combined gate.** If this iteration adds **at most 2 modules** and only *adds* to existing modules (new functions, types, events, subscriptions; no removed or changed signatures), don't stop here. Continue straight into `specify`, and show the module map and the contracts together at the specify gate. Anything that changes or removes an existing contract still gets its own design gate.
+**Small iterations: one combined gate.** If this iteration adds at most 2 modules and only *adds* to existing modules (new functions, types, events, subscriptions; no removed or changed signatures), don't stop here. Continue straight into `specify`, and show the module map and the contracts together at the specify gate. Anything that changes or removes an existing contract still gets its own design gate.

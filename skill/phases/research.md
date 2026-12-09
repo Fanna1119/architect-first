@@ -27,7 +27,7 @@ For each generic capability:
    `$AF libs search "<capability words>"`. It shows two lists: the registry's own search (npm and Cargo) and GitHub repositories in the project's language, as a second opinion, plus the names both agree on. GitHub results are repositories, so look up the package name before checking it. Registry relevance is noisy, so always add the well-known names yourself.
    - Swift and other ecosystems deps.dev doesn't index: `--registry git`. The repository is the package (`$AF libs check apple/swift-argument-parser --registry git`).
 2. Get the evidence in one call: `$AF libs check <a> <b> <c>`. It comes from deps.dev.
-   - Each line shows the verdict, version, stars, last release date, OpenSSF Scorecard score, license and reasons. Use these numbers. Don't browse GitHub or registry pages to collect them.
+   - Each line shows the verdict, version, stars, last release date, OpenSSF Scorecard score, license and reasons. These numbers are the evidence; registry and GitHub pages would only repeat them.
    - **✗ reject**: deprecated, or no release for over 2× the policy window. Don't propose it.
    - **! warn**: old release, few stars, no repository activity in 90 days (this is also how archived repos show up), or a license outside the policy. It's usable only with a stated reason.
    - **"(stars are for the whole … repo)"**: a monorepo package. The stars describe the project, not this package.
@@ -53,7 +53,7 @@ Choose on:
 ## 4. Record it
 
 - Write `.architect/research.md` from the template (`templates/research.md`). Add one section per capability with the candidates table (paste the `af libs check` lines), the decision, and the reason.
-- **Gate:** show the user the decisions in a few lines: "validation → zod; dates → build on Temporal; email → port + resend". Wait for approval.
+- **Gate:** show the user the decisions in a few lines: "validation → zod; dates → build on Temporal; email → port + resend", and wait for their approval. Libraries are hard to remove once code depends on them, so this is the user's call.
 - **No new libraries?** If no generic capability in this iteration needs a new library (everything is core, trivial, or covered by an approved library), write "No new libraries: <one line why>" in `research.md` and continue to design **without a separate gate**. Mention it in the design gate summary ("research: no new libraries") so the user can still object.
 - After approval, run `$AF libs add <pkg> --purpose "<capability>"` for each chosen library. This stores the evidence (stars, last release, license and the date checked) in `blueprint.libraries`. Add `--modules a,b` once the modules exist (during design or specify). It refuses ✗ packages unless you pass `--force` with a reason in `decisions.md`.
 - Append a short entry to `decisions.md` for each library: what was chosen, which alternatives were rejected and why.

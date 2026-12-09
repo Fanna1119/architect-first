@@ -1,8 +1,10 @@
 # Audit — detect architectural drift
 
-1. Run `$AF verify --run` and `$AF status`.
+Goal: a short list of the places where the code has drifted from the approved architecture in ways `af verify` can't see, each with a proposed fix. Code isn't changed in this phase; the user decides what to fix.
+
+1. Run `$AF verify --run` and `$AF status` for what the tool can see.
 2. Compare `.architect/decisions.md` with what's changed: for any module whose contract differs from earlier approval (check git history of `blueprint.json` when available), confirm a decision entry exists.
-3. Scan for workarounds that the tool can't see, with targeted greps rather than reading files in full:
+3. Look for workarounds the tool can't see. Targeted greps find most of them quickly:
    - type escapes in impl files. TypeScript: `as any`, `as unknown as`, `@ts-ignore`, `@ts-expect-error`. Other languages: their equivalents.
    - exports from the impl file that aren't in the contract (services: anything besides `create<X>`)
    - modules that keep state duplicating another module's responsibility

@@ -16,6 +16,6 @@ Run `$AF verify --run`. It checks:
 | Progress | stubs, test todos and end-to-end flow todos remaining | implement; flows last |
 | Commands | typecheck, test or lint failed | fix the code; only the last 40 lines are shown |
 
-A clean verify means the skeleton or implementation is consistent with the architecture. Run it at the end of every phase from scaffold onward, and after every module is implemented.
+A clean verify means the skeleton or implementation is consistent with the architecture. It's the completion check for scaffold, for each implemented module and for each refactor step.
 
-**Iteration done** = `af verify --run` is green, `af status` shows every module in scope complete, **and** the flows line shows 0 todos: every flow of the iteration has a real end-to-end test, kept in the repository. If the iteration was reviewed (`af review`), no confirmed critical or high finding may be open; `af verify` fails on those. Then hand over to the person who will test it: the QA handoff phase (`phases/qa-handoff.md`) lists what still needs a human. A failed critical or high scenario also fails `af verify`.
+**Iteration done** = `af verify --run` is green, `af status` shows every module in scope complete, and the flows line shows 0 todos: every flow of the iteration has a real end-to-end test, kept in the repository. If the iteration was reviewed (`af review`), no confirmed critical or high finding may be open; `af verify` fails on those. Then hand over to the person who will test it: the QA handoff phase (`phases/qa-handoff.md`) lists what still needs a human. A failed critical or high scenario also fails `af verify`.
