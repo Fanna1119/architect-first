@@ -2,7 +2,8 @@
  * Helpers shared by the TypeScript adapter and adapters derived from it (frameworks).
  * Blueprint signatures/types in these adapters use TypeScript type syntax.
  */
-import { join, relative } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   type ApiFn,
   type Blueprint,
@@ -52,6 +53,11 @@ export const isAsync = (sig: string) => /^Promise\s*</.test(returnType(sig) ?? "
 export const ext = (bp: Blueprint, fallback: string) => bp.config.importExtension ?? fallback;
 
 export function depSpecifier(bp: Blueprint, from: Module, to: Module, file: string, extension: string): string {
+  // another subsystem's module: through its path alias (@imaging/todo-list/contract), when it lives in that subsystem's srcRoot
+  if (to.external && to.importName && to.externalSrcRoot) {
+    const inner = relative(to.externalSrcRoot, join(modulePath(bp, to), file)).split("\\").join("/");
+    if (!inner.startsWith("..")) return `${to.importName}/${inner}${extension}`;
+  }
   let rel = relative(modulePath(bp, from), join(modulePath(bp, to), file)).split("\\").join("/");
   if (!rel.startsWith(".")) rel = "./" + rel;
   return rel + extension;
@@ -249,3 +255,100 @@ export function esContextNotes(bp: Blueprint, m: Module): string[] {
   for (const d of injectedDeps(bp, m)) notes.push(`fake${pascal(d.id)}({ ... }) from ${d.id}'s testing file fakes deps.${camel(d.id)}.`);
   return notes;
 }
+
+// ── Workspaces: references between subsystems go through tsconfig "paths" ──
+
+type TsConfig = { extends?: string | string[]; compilerOptions?: { paths?: Record<string, string[]>; baseUrl?: string } };
+
+const readTsconfig = (file: string): TsConfig => Bun.JSONC.parse(readFileSync(file, "utf8")) as TsConfig;
+
+/** `file` and the tsconfig files it extends (relative `extends` only; package bases have no project paths) */
+function tsconfigChain(file: string): { file: string; json: TsConfig }[] {
+  const chain: { file: string; json: TsConfig }[] = [];
+  let at: string | undefined = file;
+  while (at && existsSync(at) && !chain.some((c) => c.file === at)) {
+    const json = readTsconfig(at);
+    chain.push({ file: at, json });
+    const ext = [json.extends ?? []].flat().find((e) => e.startsWith("."));
+    at = ext ? resolve(dirname(at), ext.endsWith(".json") ? ext : `${ext}.json`) : undefined;
+  }
+  return chain;
+}
+
+/** The folder `paths` values are relative to, for a config: its (inherited) baseUrl, else the file's own folder */
+function pathsBase(chain: { file: string; json: TsConfig }[], from: number): string {
+  for (const c of chain.slice(from)) if (c.json.compilerOptions?.baseUrl) return resolve(dirname(c.file), c.json.compilerOptions.baseUrl);
+  return dirname(chain[from]!.file);
+}
+
+const dotted = (p: string) => (p.startsWith(".") ? p : `./${p}`);
+
+/** The tsconfig.json that governs a folder: the nearest one in it or above it, up to the root */
+function nearestTsconfig(root: string, dir: string): string | null {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    if (existsSync(join(d, "tsconfig.json"))) return join(d, "tsconfig.json");
+    if (d === resolve(root) || d === dirname(d)) return null;
+  }
+}
+
+/**
+ * Workspace support for TypeScript-style adapters: another subsystem is imported as "@<subsystem>/…",
+ * mapped to its srcRoot by compilerOptions.paths in the tsconfig that governs the consumer.
+ */
+export const tsWorkspace = {
+  importName: (_root: string, provider: { id: string }) => `@${provider.id}`,
+  async link(
+    root: string,
+    self: { id: string; path: string },
+    providers: { id: string; srcRoot: string; importName: string }[],
+    fix: boolean,
+  ): Promise<{ added: string[]; missing: string[] }> {
+    const added: string[] = [];
+    const missing: string[] = [];
+    const unique = [...new Map(providers.map((p) => [p.id, p])).values()];
+    if (!unique.length) return { added, missing };
+    const file = nearestTsconfig(root, join(root, self.path));
+    const want = (p: (typeof unique)[number], base: string) => [`${p.importName}/*`, `${dotted(relative(base, resolve(root, p.srcRoot)).split("\\").join("/"))}/*`] as const;
+    if (!file) {
+      for (const p of unique) missing.push(`no tsconfig.json in ${self.path} or above; it needs compilerOptions.paths ${JSON.stringify(Object.fromEntries([want(p, join(root, self.path))].map(([k, v]) => [k, [v]])))}`);
+      return { added, missing };
+    }
+    const shown = relative(root, file).split("\\").join("/");
+    const chain = tsconfigChain(file);
+    const definer = chain.findIndex((c) => c.json.compilerOptions?.paths);
+    const current = definer >= 0 ? chain[definer]!.json.compilerOptions!.paths! : {};
+    const currentBase = definer >= 0 ? pathsBase(chain, definer) : pathsBase(chain, 0);
+    const maps = (p: (typeof unique)[number]) =>
+      (current[`${p.importName}/*`] ?? []).some((v) => resolve(currentBase, v.replace(/\/\*$/, "")) === resolve(root, p.srcRoot));
+    const absent = unique.filter((p) => !maps(p));
+    if (!absent.length) return { added, missing };
+
+    // written into the nearest tsconfig; it must be plain JSON so nothing (comments) gets lost
+    let plain: TsConfig | null = null;
+    try {
+      plain = JSON.parse(readFileSync(file, "utf8")) as TsConfig;
+    } catch {}
+    const base = pathsBase(chain, 0);
+    if (!fix || !plain) {
+      for (const p of absent) {
+        const [k, v] = want(p, base);
+        missing.push(`${shown} compilerOptions.paths needs "${k}": ["${v}"]${fix ? " (the file has comments, so af leaves it to you)" : ""}`);
+      }
+      return { added, missing };
+    }
+    const options = (plain.compilerOptions ??= {});
+    if (!options.paths) {
+      // own paths replace inherited ones, so carry the inherited aliases over (relative to this file)
+      options.paths = {};
+      for (const [k, vs] of Object.entries(current))
+        options.paths[k] = vs.map((v) => dotted(relative(base, resolve(currentBase, v)).split("\\").join("/")));
+    }
+    for (const p of absent) {
+      const [k, v] = want(p, base);
+      options.paths[k] = [v];
+      added.push(`${shown} compilerOptions.paths: "${k}": ["${v}"]`);
+    }
+    await Bun.write(file, JSON.stringify(plain, null, 2) + "\n");
+    return { added, missing };
+  },
+};

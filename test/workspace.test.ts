@@ -1,6 +1,6 @@
 /** Workspaces: subsystems with their own blueprints, all architecture files under the root .architect/ */
 import { describe, test, expect } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT, afEnv } from "./helpers";
@@ -164,6 +164,8 @@ describe("workspaces", () => {
 /** imaging (the example, exporting todo-list and task) and filters (report uses them), approved and scaffolded */
 async function connected() {
   const w = await workspace();
+  // one tsconfig at the root governs both subsystems (tsc -p . checks them together)
+  for (const d of ["imaging", "filters"]) rmSync(join(w.dir, d, "tsconfig.json"));
   await w.write("tsconfig.base.json", await Bun.file(join(ROOT, "tsconfig.json")).text());
   await w.write("tsconfig.json", JSON.stringify({ extends: "./tsconfig.base.json" }));
   const imaging = await w.json(".architect/subsystems/imaging/blueprint.json");
@@ -196,11 +198,20 @@ describe("references between subsystems", () => {
       "imaging:task": { hash: expect.any(String) },
     });
     expect(w.af(".", "scaffold", "--in", "imaging").code).toBe(0);
-    expect(w.af(".", "scaffold", "--in", "filters").code).toBe(0);
+    // before scaffold, verify names the missing alias; scaffold adds it to the governing tsconfig
+    expect(w.af("filters", "verify").out).toContain('tsconfig.json compilerOptions.paths needs "@imaging/*": ["./imaging/src/*"]');
+    const scaffold = w.af(".", "scaffold", "--in", "filters");
+    expect(scaffold.code).toBe(0);
+    expect(scaffold.out).toContain('- tsconfig.json compilerOptions.paths: "@imaging/*": ["./imaging/src/*"]');
+    // own paths replace inherited ones, so the base's alias is carried over
+    expect((await w.json("tsconfig.json")).compilerOptions.paths).toEqual({
+      "architect-first": ["./skill/scripts/lib/languages/kit.ts"],
+      "@imaging/*": ["./imaging/src/*"],
+    });
 
     const contract = await Bun.file(join(w.dir, "filters/src/report/contract.ts")).text();
-    expect(contract).toContain('import type { Task } from "../../../imaging/src/task/contract";');
-    expect(contract).toContain('import type { TodoListApi } from "../../../imaging/src/todo-list/contract";');
+    expect(contract).toContain('import type { Task } from "@imaging/task/contract";');
+    expect(contract).toContain('import type { TodoListApi } from "@imaging/todo-list/contract";');
     expect(contract).toContain('todoList: Pick<TodoListApi, "list">;');
     // the composition root receives todo-list; only imaging's composition root builds it
     const wiring = await Bun.file(join(w.dir, "filters/src/filters-app/contract.ts")).text();
@@ -302,4 +313,96 @@ describe("references between subsystems", () => {
     expect(await Bun.file(join(w.dir, ".architect/subsystems/tasks/decisions.md")).text()).toContain("moved task from imaging to tasks");
     expect(w.af(".", "validate").out).toContain("0 error(s)");
   });
+});
+
+/** Two Rust crates as subsystems: imaging (the example, crate "image-core", exporting task and todo-list) and filters (report uses them) */
+async function rustWorkspace(dirs: { imaging: string; filters: string }, rootToml?: string) {
+  const w = setup();
+  const crate = (name: string) => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n`;
+  if (rootToml) await w.write("Cargo.toml", rootToml);
+  for (const [d, name] of [[dirs.imaging, "image-core"], [dirs.filters, "filters"]] as const) {
+    mkdirSync(join(w.dir, d), { recursive: true });
+    await w.write(`${d}/Cargo.toml`, crate(name));
+  }
+  expect(w.af(".", "workspace", "init", "image-editor").code).toBe(0);
+  expect(w.af(".", "workspace", "add", "imaging", "--path", dirs.imaging, "--language", "rust").code).toBe(0);
+  expect(w.af(".", "workspace", "add", "filters", "--path", dirs.filters, "--language", "rust").code).toBe(0);
+  const imaging = await w.json(".architect/subsystems/imaging/blueprint.json");
+  const example = await Bun.file(join(ROOT, "skill/languages/rust/example.json")).json();
+  await w.write(".architect/subsystems/imaging/blueprint.json", { ...example, config: imaging.config, exports: ["task", "todo-list"] });
+  const filters = await w.json(".architect/subsystems/filters/blueprint.json");
+  filters.config.layers = ["feature", "app"];
+  filters.modules = [
+    {
+      id: "report",
+      layer: "feature",
+      responsibility: "Summarizes the to-do list.",
+      dependsOn: ["imaging:todo-list", "imaging:task"],
+      uses: { "imaging:todo-list": ["list"] },
+      types: [{ name: "Summary", definition: "struct { open: usize, first: Option<Task> }" }],
+      api: [{ name: "summarize", signature: "() -> Summary", doc: "Counts open tasks.", behaviors: ["counts open tasks"] }],
+    },
+    { id: "filters-app", layer: "app", kind: "composition", responsibility: "Wires the filters subsystem.", dependsOn: ["report"] },
+  ];
+  await w.write(".architect/subsystems/filters/blueprint.json", filters);
+  expect(w.af(".", "approve", "--in", "imaging").code).toBe(0);
+  expect(w.af(".", "approve", "--in", "filters").code).toBe(0);
+  return w;
+}
+
+const cargoIn = (dir: string, ...args: string[]) => {
+  const r = Bun.spawnSync(["cargo", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+  return { code: r.exitCode, err: r.stderr.toString() };
+};
+
+describe.skipIf(Bun.which("cargo") === null)("references between Rust subsystems (crates)", () => {
+  test("generated code uses the other crate; scaffold creates the Cargo workspace, the dependency and the test-util feature", async () => {
+    const w = await rustWorkspace({ imaging: "imaging", filters: "filters" });
+    const provider = w.af(".", "scaffold", "--in", "imaging");
+    expect(provider.out).toContain('- Cargo.toml: created a Cargo workspace with member "imaging"');
+    expect(provider.out).toContain("- imaging/Cargo.toml [features]: test-util = []");
+    expect(await Bun.file(join(w.dir, "imaging/src/todo_list/mod.rs")).text()).toContain('#[cfg(any(test, feature = "test-util"))]\npub mod testing;');
+
+    const before = w.af("filters", "verify");
+    expect(before.out).toContain('Cargo.toml [workspace] members needs "filters"');
+    expect(before.out).toContain('filters/Cargo.toml [dependencies] needs image-core = { path = "../imaging" }');
+    const consumer = w.af(".", "scaffold", "--in", "filters");
+    expect(consumer.out).toContain('- Cargo.toml [workspace] members: "filters"');
+    expect(consumer.out).toContain('- filters/Cargo.toml [dependencies]: image-core = { path = "../imaging" }');
+    expect(consumer.out).toContain('- filters/Cargo.toml [dev-dependencies]: image-core = { path = "../imaging", features = ["test-util"] }');
+    expect(await Bun.file(join(w.dir, "Cargo.toml")).text()).toBe('[workspace]\nresolver = "3"\nmembers = ["imaging", "filters"]\n');
+
+    // the crate's own name (image-core → image_core), not the subsystem id
+    const contract = await Bun.file(join(w.dir, "filters/src/report/contract.rs")).text();
+    expect(contract).toContain("use image_core::task::Task;");
+    expect(contract).toContain("use image_core::todo_list::TodoListApi;");
+    expect(await Bun.file(join(w.dir, "filters/src/report/testing.rs")).text()).toContain("use image_core::todo_list::testing::fake_todo_list;");
+    const wiring = await Bun.file(join(w.dir, "filters/src/filters_app/contract.rs")).text();
+    expect(wiring).toContain("pub fn compose_filters_app(external: FiltersAppExternal, overrides: FiltersAppOverrides) -> FiltersAppContainer {");
+    expect(wiring).not.toContain("create_todo_list");
+
+    const cargo = cargoIn(w.dir, "test", "--workspace", "--quiet");
+    expect(cargo.err).not.toContain("error");
+    expect(cargo.code).toBe(0);
+    expect(w.af(".", "verify").out).toContain("2/2 subsystem(s) pass");
+  }, 240_000);
+
+  test("an existing Cargo workspace: glob members are recognized, [workspace.dependencies] is used", async () => {
+    const root = '[workspace]\nresolver = "3"\nmembers = [\n    "crates/imaging",\n]\n\n[workspace.dependencies]\n';
+    const w = await rustWorkspace({ imaging: "crates/imaging", filters: "crates/filters" }, root);
+    w.af(".", "scaffold", "--in", "imaging");
+    const consumer = w.af(".", "scaffold", "--in", "filters");
+    expect(consumer.out).toContain('- Cargo.toml [workspace.dependencies]: image-core = { path = "crates/imaging" }');
+    expect(consumer.out).toContain("- crates/filters/Cargo.toml [dependencies]: image-core = { workspace = true }");
+    expect(consumer.out).toContain('- crates/filters/Cargo.toml [dev-dependencies]: image-core = { workspace = true, features = ["test-util"] }');
+    expect(await Bun.file(join(w.dir, "Cargo.toml")).text()).toBe(
+      '[workspace]\nresolver = "3"\nmembers = [\n    "crates/imaging",\n    "crates/filters",\n]\n\n[workspace.dependencies]\nimage-core = { path = "crates/imaging" }\n',
+    );
+    const cargo = cargoIn(w.dir, "check", "--workspace", "--all-targets", "--quiet");
+    expect(cargo.err).not.toContain("error");
+    expect(cargo.code).toBe(0);
+    // a glob member covers new crates: nothing to add
+    await w.write("Cargo.toml", (await Bun.file(join(w.dir, "Cargo.toml")).text()).replace(/members = \[[\s\S]*?\]/, 'members = ["crates/*"]'));
+    expect(w.af(".", "verify", "--in", "filters").out).not.toContain("[workspace] members");
+  }, 240_000);
 });

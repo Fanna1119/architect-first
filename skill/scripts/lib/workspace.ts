@@ -123,7 +123,7 @@ export async function subsystemBlueprint(root: string, id: string): Promise<Blue
  * The read-only copy of another subsystem's module that a consumer sees: its contract (types, errors,
  * api, events, invariants), its code location, nothing about its own dependencies or wiring.
  */
-export function externalModule(provider: Blueprint, subsystemId: string, m: Module): Module {
+export function externalModule(provider: Blueprint, subsystemId: string, m: Module, importName?: string): Module {
   return {
     id: `${subsystemId}:${m.id}`,
     external: subsystemId,
@@ -139,6 +139,8 @@ export function externalModule(provider: Blueprint, subsystemId: string, m: Modu
     invariants: m.invariants,
     // the provider's current contract, compared with the hash the consumer recorded in "imports"
     approvedHash: contractHash(m),
+    externalSrcRoot: provider.config.srcRoot,
+    importName,
   };
 }
 
@@ -146,7 +148,14 @@ export function externalModule(provider: Blueprint, subsystemId: string, m: Modu
  * Load the modules of other subsystems that `bp` (subsystem `self`) references into `bp.externals`,
  * plus the workspace's shared libraries. Returns the references that can't be used, with the reason.
  */
-export async function attachExternals(root: string, ws: Workspace, self: string, bp: Blueprint): Promise<string[]> {
+export async function attachExternals(
+  root: string,
+  ws: Workspace,
+  self: string,
+  bp: Blueprint,
+  /** The language's name for a provider (see WorkspaceSupport.importName); "!reason" when it can't be referenced */
+  importName?: (provider: Subsystem) => string,
+): Promise<string[]> {
   const errors: string[] = [];
   const me = getSubsystem(ws, self);
   bp.externals = [];
@@ -177,10 +186,6 @@ export async function attachExternals(root: string, ws: Workspace, self: string,
       errors.push(`${at}: [${mid}] is internal to ${sid}; ${sid} exports ${provider.exports?.length ? provider.exports.join(", ") : "nothing"}`);
       continue;
     }
-    if (bp.config.language === "rust" || provider.config.language === "rust") {
-      errors.push(`${at}: references between Rust subsystems aren't supported yet (each subsystem is its own crate)`);
-      continue;
-    }
     if (bp.modules.some((x) => x.id === mid) || bp.externals.some((x) => localId(x.id) === mid)) {
       errors.push(`${at}: this subsystem already has a module named "${mid}"; generated names (${mid} → Api, create, fake) would collide`);
       continue;
@@ -193,7 +198,9 @@ export async function attachExternals(root: string, ws: Workspace, self: string,
       if (theirs > mine) errors.push(`${at}: ${self} (${me.layer}) must not depend on the higher workspace layer ${sid} (${sub.layer})`);
     }
     if (m.status !== "approved") errors.push(`${at}: [${mid}] isn't approved in ${sid} yet, so its contract can still change`);
-    bp.externals.push(externalModule(provider, sid, m));
+    const name = provider.config.language === bp.config.language ? importName?.(sub) : undefined;
+    if (name?.startsWith("!")) errors.push(`${at}: ${name.slice(1)}`);
+    bp.externals.push(externalModule(provider, sid, m, name && !name.startsWith("!") ? name : undefined));
   }
   return errors;
 }
@@ -274,7 +281,9 @@ export async function splitSubsystem(root: string, ws: Workspace, fromId: string
   const from = await read(fromId);
   const to = await read(toId);
   if (from.config.language !== to.config.language) return { lines, errors: [`${fromId} is ${from.config.language} and ${toId} is ${to.config.language}; modules can only move between subsystems in the same language`] };
-  if (from.config.language === "rust") return { lines, errors: ["references between Rust subsystems aren't supported yet, so Rust modules can't be split out"] };
+  // a Rust module lives in its crate's src/<module>/; moving it to another subsystem means moving the code to that crate
+  if (from.config.language === "rust")
+    return { lines, errors: ["Rust modules live inside their crate, so a split moves code: move each module's folder to the other crate, then move its blueprint entry by hand"] };
   const moving = new Set(ids);
   const unknown = ids.filter((id) => !from.modules.some((m) => m.id === id));
   if (unknown.length) return { lines, errors: [`${fromId} has no module(s): ${unknown.join(", ")}`] };

@@ -31,6 +31,7 @@ import {
   renderTestFile,
   serviceStubMember,
   stubThrow,
+  tsWorkspace,
   validateSignatures,
 } from "./common";
 import type { LanguageAdapter } from "../../scripts/lib/languages/types";
@@ -224,4 +225,5 @@ export const typescript: LanguageAdapter = {
   renderFlowBlock: (_bp, f) => renderEsFlowBlock(f),
   hasFlowBlock: hasEsFlowBlock,
   contextNotes: esContextNotes,
+  workspace: tsWorkspace,
 };

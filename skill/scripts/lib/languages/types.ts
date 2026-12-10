@@ -153,4 +153,31 @@ export interface LanguageAdapter {
    * automated. Without it, only module-level todo counts are known.
    */
   pendingCases?(testText: string, m: Module, fn: ApiFn | null, cases: string[]): string[];
+
+  /**
+   * Optional: references between workspace subsystems. Use the language's own mechanisms (tsconfig
+   * paths, Cargo dependencies and features), never a parallel af-only configuration. Without this
+   * hook, references fall back to relative file paths.
+   */
+  workspace?: WorkspaceSupport;
+}
+
+/** A workspace subsystem as the adapter's workspace hooks see it */
+export type SubsystemRef = { id: string; path: string };
+/** A subsystem this one references: where its code is and the name the consumer imports it by */
+export type ProviderLink = SubsystemRef & { srcRoot: string; importName: string };
+
+export interface WorkspaceSupport {
+  /**
+   * The name other subsystems' code imports `provider` by (a path alias, a crate name), read from the
+   * provider's own manifest when there is one. A string starting with "!" is an error explaining why
+   * the subsystem can't be referenced yet.
+   */
+  importName(root: string, provider: SubsystemRef): string;
+  /**
+   * The build-tool wiring the references need (path aliases, dependencies, a test-utility feature for
+   * exported fakes), in the tool's own files. Lists what is missing; with `fix`, adds it where that can
+   * be done without losing anything and lists what it added.
+   */
+  link(root: string, self: SubsystemRef & { bp: Blueprint }, providers: ProviderLink[], fix: boolean): Promise<{ added: string[]; missing: string[] }>;
 }

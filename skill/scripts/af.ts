@@ -234,8 +234,27 @@ async function ctx(): Promise<{ root: string; bp: Blueprint }> {
     process.exit(1);
   }
   const bp = await loadBlueprint(root);
-  if (workspace && subsystem) externalErrors = await attachExternals(root, workspace, subsystem.id, bp);
+  if (workspace && subsystem) externalErrors = await attachExternals(root, workspace, subsystem.id, bp, importNames(root, bp));
   return { root, bp };
+}
+
+/** The language's name for another subsystem (a path alias, a crate name), if it has workspace support */
+function importNames(root: string, bp: Blueprint): ((s: Subsystem) => string) | undefined {
+  const support = adapterFor(bp).workspace;
+  return support ? (s) => support.importName(root, s) : undefined;
+}
+
+/**
+ * The build-tool wiring this subsystem's references need (tsconfig paths, Cargo dependencies and
+ * features), checked in the tool's own files; with `fix`, added where that loses nothing.
+ */
+async function linkSubsystem(root: string, bp: Blueprint, fix: boolean): Promise<{ added: string[]; missing: string[] }> {
+  const support = adapterFor(bp).workspace;
+  if (!workspace || !subsystem || !support) return { added: [], missing: [] };
+  const providers = (bp.externals ?? [])
+    .filter((x) => x.importName && getSubsystem(workspace!, x.external!))
+    .map((x) => ({ ...getSubsystem(workspace!, x.external!)!, srcRoot: x.externalSrcRoot!, importName: x.importName! }));
+  return support.link(root, { id: subsystem.id, path: subsystem.path, bp }, providers, fix);
 }
 
 /** References to other subsystems that can't be used (set by ctx); validate and verify report them as errors */
@@ -476,7 +495,7 @@ async function eachSubsystem<T>(root: string, fn: (s: Subsystem, bp: Blueprint) 
     setArchDir(subsystemArchDir(s.id));
     if (!existsSync(archPath(root, BLUEPRINT_FILE))) continue;
     const bp = await loadBlueprint(root);
-    externalErrors = await attachExternals(root, workspace!, s.id, bp);
+    externalErrors = await attachExternals(root, workspace!, s.id, bp, importNames(root, bp));
     results.push({ s, result: await fn(s, bp) });
   }
   setArchDir(ARCH_DIR_NAME);
@@ -1136,6 +1155,10 @@ const commands: Record<string, () => Promise<void>> = {
         }
       }
     }
+    // references to other subsystems: the language's own wiring (tsconfig paths, Cargo dependencies)
+    const link = await linkSubsystem(root, bp, !dry);
+    for (const a of link.added) out(`- ${a}`);
+    for (const m of link.missing) out(`- ! ${m}`);
     // after generation succeeded: the schema copy follows the skill's version; editors and Claude read it next to the blueprint
     const schemaState = await writeIfChanged(archPath(root, SCHEMA_FILE), await Bun.file(SCHEMA_PATH).text(), dry);
     if (schemaState !== "unchanged") out(`- ${archDir()}/${SCHEMA_FILE}: ${schemaState}`);
@@ -1312,6 +1335,12 @@ const commands: Record<string, () => Promise<void>> = {
           failed = true;
         } else out(`  ✓ ${x.id} (synced ${rec.synced})`);
       }
+    }
+    const link = await linkSubsystem(root, bp, false);
+    if (link.missing.length) {
+      if (!bp.externals?.length) out("Imports (other subsystems' contracts):");
+      for (const m of link.missing) out(`  ✗ ${m}  (\`af scaffold\` adds it)`);
+      failed = true;
     }
     for (const m of bp.modules) {
       if (m.status === "approved" && m.approvedHash && m.approvedHash !== contractHash(m))

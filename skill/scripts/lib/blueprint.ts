@@ -67,6 +67,13 @@ export type Module = {
   approvedHash?: string;
   /** Runtime only, never saved: the workspace subsystem this module was loaded from (see Blueprint.externals) */
   external?: string;
+  /** Runtime only, external modules: the provider subsystem's srcRoot (repository-relative) */
+  externalSrcRoot?: string;
+  /**
+   * Runtime only, external modules: the name the consumer's code imports the provider by, as the
+   * language's own tooling names it (a tsconfig path alias such as "@imaging", a Rust crate name)
+   */
+  importName?: string;
 };
 
 /** An approved third-party package, with the evidence it was chosen on (`af libs add` fills this in) */

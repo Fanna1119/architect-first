@@ -237,7 +237,9 @@ export type Violation = { file: string; spec: string; message: string };
 
 export async function boundaryCheck(root: string, bp: Blueprint): Promise<{ violations: Violation[]; orphans: string[] }> {
   const ownerOf = ownerResolver(root, bp);
+  // configured aliases, plus the import names of other subsystems (e.g. "@imaging/" → imaging's srcRoot)
   const aliases = Object.entries(bp.config.aliases ?? {});
+  for (const x of bp.externals ?? []) if (x.importName && x.externalSrcRoot) aliases.push([`${x.importName}/`, x.externalSrcRoot]);
   const lang = adapterFor(bp);
   /** Default resolution: relative paths and configured alias prefixes */
   const resolveEs = (spec: string, file: string): string | null => {

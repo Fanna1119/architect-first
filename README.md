@@ -667,8 +667,15 @@ $ af verify
 { "id": "report", "dependsOn": ["imaging:todo-list", "imaging:task"], "uses": { "imaging:todo-list": ["list"] }, … }
 ```
 
-- The generated contract imports `TodoListApi` and `Task` from imaging's contract files, and `af context report` shows their signatures inline, as for any dependency.
+- The generated contract imports `TodoListApi` and `Task` from imaging, and `af context report` shows their signatures inline, as for any dependency.
 - Tests use imaging's generated fakes (`fakeTodoList`).
+- References use the language's own mechanisms, so the build tools, the editor and the compiler see the same thing af does. `af scaffold` adds what's missing, and `af verify` fails while it is missing:
+
+| Language | Generated import | Wiring, in the tool's own files |
+|---|---|---|
+| TypeScript | `import type { TodoListApi } from "@imaging/todo-list/contract"` | `"@imaging/*": ["../imaging/src/*"]` in `compilerOptions.paths` of the nearest `tsconfig.json` (a tsconfig with comments is left to you: af prints the line) |
+| Rust (each subsystem is a crate in a Cargo workspace) | `use image_core::todo_list::TodoListApi;`, with the crate's own name from its `Cargo.toml` | the crate is a member of the root `[workspace]` (globs like `crates/*` count; without a root `Cargo.toml`, af creates a virtual workspace). The consumer depends on the provider: `image-core = { path = "../imaging" }`, or `{ workspace = true }` plus one entry in `[workspace.dependencies]` when the project uses that table. The same dependency under `[dev-dependencies]` turns on `features = ["test-util"]`, and the exporting crate declares `test-util = []`, which exposes its fakes to other crates' tests |
+
 - A subsystem never builds another subsystem's services. Its composition root receives them instead: `composeFiltersApp(external: { todoList }, overrides)`. Whoever starts the program wires the subsystems together, in a few lines in an entry point: `const imaging = composeApp(); const filters = composeFiltersApp({ todoList: imaging.todoList });`.
 - Only exported modules can be used, only from the same or a lower workspace layer, and cycles between subsystems are errors.
 
@@ -688,7 +695,7 @@ Imports (other subsystems' contracts):
 - `af workspace split <from> <to> --modules a,b` moves modules to another subsystem. It rewrites every reference across the workspace, adds the exports that are now needed, and logs the move in both `decisions.md` files. The code stays where it is: the moved modules keep their folder as `path`.
 - `.architect/workspace.schema.json` describes every field of `workspace.json`.
 
-**Not supported yet:** references between Rust subsystems (each is its own crate), references between subsystems in different languages, and generating the top-level wiring of all subsystems.
+**Not supported yet:** references between subsystems in different languages, splitting Rust subsystems (that moves code between crates), and generating the top-level wiring of all subsystems.
 
 ---
 
@@ -884,6 +891,6 @@ bun run af help     # run the CLI locally
 ## Limitations
 
 - Adapters ship for **TypeScript** and **Rust**, with Kotlin as an example user adapter. Other languages need an adapter (see [Languages](#languages)). The phases and blueprint already work for any language.
-- Rust: one crate with flat module folders (no custom `path`). For workspaces, use one blueprint per crate.
+- Rust: one crate per blueprint, with flat module folders (no custom `path`). Several crates are a [workspace](#workspaces), one subsystem per crate.
 - Generated TypeScript stubs have no parameters (`create: async () => {…}`). The type system accepts this, and the implementer adds the parameters when writing the body.
 - Boundary checks cover relative imports and configured aliases (TypeScript) and `crate::`/`super::` paths (Rust). Package imports aren't restricted.

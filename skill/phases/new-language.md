@@ -19,6 +19,8 @@ The rules and the full interface are in `languages/README.md` and `scripts/lib/l
    - The typecheck and test commands.
 
    Mirror the TypeScript and Rust adapters wherever the language allows.
+
+   **Stay with the language and its tools.** Each convention is the one the language's community already uses, and anything af needs from the build goes in the tool's own files: tsconfig `paths`, Cargo dependencies and features, Gradle source sets. Don't invent a parallel configuration that only af understands. If af needs information the tool has no field for, use the tool's slot for extensions (`[package.metadata.architect-first]` in Cargo.toml). The reason: the compiler, the editor and other developers then see the same project af sees, and nothing breaks when af isn't there.
 4. Run `$AF languages new <id> --ext <ext> --detect <marker files> [--user | --builtin]`. It creates a skeleton adapter, and every language-specific member throws until you implement it. Implement the members in the order the file header gives. Project and user adapters import helpers from `"architect-first"`.
    - Stubs must contain `NOT_IMPLEMENTED: <module>.<fn>`, and `renderContract` must be deterministic (rules 1 and 2 in the guide).
    - Optionally write `example.json` next to the adapter: the to-do example with every type, signature and payload in the new language's syntax. For a built-in adapter it's required, plus `FIXTURES["<id>"]` in `test/conformance.test.ts`; run `bun test` after each group of members.
@@ -28,6 +30,7 @@ The rules and the full interface are in `languages/README.md` and `scripts/lib/l
    - Run the language's typecheck. The skeleton must compile with every stub in place.
    - For a built-in adapter with the toolchain installed, add a test like `test/rust.test.ts` that does the same, skipped when the toolchain is missing.
 6. Fill in `config.commands` in the adapter's `defaults`, so that `af verify --run` runs the typecheck and the tests.
+7. **Workspaces** (optional): implement `workspace` (`importName`, `link`) so subsystems can use each other's modules. `importName` is the name the language imports another subsystem by (a path alias, the package or crate name from its manifest). `link` checks and adds the dependency in the build tool's own files. Without it, references fall back to relative file paths.
 
 Set the adapter's `registry` to its deps.dev package system (`npm`, `cargo`, `pypi`, `go`, `maven`, `nuget`, `rubygems`), or to `git` when packages are identified by their repository, as with Swift. If none of those fit, leave it out: library research is then done by hand, and `af libs add` records libraries without evidence. Don't add a registry client as part of this phase.
 
