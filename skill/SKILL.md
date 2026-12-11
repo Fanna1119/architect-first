@@ -26,7 +26,8 @@ AF="bun ${CLAUDE_SKILL_DIR}/scripts/af.ts"
 Run it from the target project's root. `$AF help` lists every command. The ones you'll use most:
 - **state:** `status`, `next`, `progress`
 - **implementing:** `context <id>`, `verify [--run]`
-- **blueprint edits:** `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add`. These validate before saving and keep the JSON stable. A direct, targeted edit of `blueprint.json` is fine too.
+- **blueprint edits:** `module add`, `api add`, `type add`, `error add`, `event add`, `subscribe add`, `invariant add`, `dep add`, `flow add`. These validate before saving and keep the JSON stable.
+- **one module, without the whole file:** `module show <id>` prints one module as JSON; `module set <id> <field> <json|text>` changes one field, and `module set <id> --file <f>` writes back an edited copy of `module show`. Both validate like the add commands and refuse contract changes to approved modules. Use these instead of reading `blueprint.json`: on a large blueprint the whole file costs tens of thousands of tokens, and one module is a few hundred.
 - **gates:** `approve`, `reopen`, `scaffold`
 - **other phases:** `libs`, `scan`, `review`, `qa`, `graph`, `docs`
 

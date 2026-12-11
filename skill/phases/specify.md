@@ -43,7 +43,7 @@ Add `flows` (top level of the blueprint), one per key flow in `requirements.md �
 - The quality bar above holds.
 - `$AF docs` has written `.architect/ARCHITECTURE.md` for the user to review.
 
-The edit commands validate before saving: `$AF api add <module> <name> --sig "…" --doc "…" --behavior "…" [--behavior …] [--throws E]`, `$AF type add`, `$AF error add`, `$AF event add`, `$AF subscribe add`, `$AF invariant add`, `$AF flow add` (see `$AF help`). A targeted edit of `blueprint.json` works for anything they don't cover.
+The edit commands validate before saving: `$AF api add <module> <name> --sig "…" --doc "…" --behavior "…" [--behavior …] [--throws E]`, `$AF type add`, `$AF error add`, `$AF event add`, `$AF subscribe add`, `$AF invariant add`, `$AF flow add` (see `$AF help`). For anything they don't cover, `$AF module set <id> <field> <json>` changes one field, or `$AF module show <id>` → edit a copy → `$AF module set <id> --file <copy>`. Don't read the whole `blueprint.json` for this: it grows with every module, and one module is all an edit needs.
 
 **Gate:** once the user approves, run `$AF approve`. Without ids it approves only the draft modules and prints which ones; already approved modules are untouched. Approval is the point at which contracts freeze: it records the date and a contract hash, and `af verify` flags any later change that skipped `af reopen`.
 

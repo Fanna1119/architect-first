@@ -4,7 +4,7 @@
  * Usage: bun af.ts <command> [args] [--root <dir>]
  */
 import { dirname, join, relative } from "node:path";
-import { existsSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import {
   archDir,
   archPath,
@@ -124,6 +124,10 @@ const HELP = `architect-first (af)
                                git = a repository as the package, e.g. Swift: github.com/apple/swift-argument-parser)
   Blueprint edits (validated before saving; approved modules must be reopened first):
   module add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]
+  module show <id>            one module as JSON (read this instead of the whole blueprint.json)
+  module set <id> <field> <json|text>
+                              change one field (null removes it); approved contracts need \`af reopen\` first
+  module set <id> --file <f>  replace the module with an edited copy of \`af module show\`
   api add <module> <name> --sig "…" --doc "…" [--behavior "…"]… [--throws E]…
   type add <module> <Name> --def "…" [--doc "…"]
   error add <module> <Name> [--doc "…"]
@@ -298,8 +302,8 @@ const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()
  * Apply one edit and save only if it introduces no new validation errors. Formatting stays
  * canonical (2-space JSON + trailing newline), so unrelated parts of the file don't change.
  */
-async function edit(usage: string, change: (bp: Blueprint, pos: string[]) => string | { error: string }) {
-  if (args[0] !== "add") return fail(`Usage: af ${cmd} ${usage}`);
+async function edit(usage: string, change: (bp: Blueprint, pos: string[]) => string | { error: string }, sub = "add") {
+  if (args[0] !== sub) return fail(`Usage: af ${cmd} ${usage}`);
   const { root, bp } = await ctx();
   const before = validate(bp);
   const pos = args.slice(1);
@@ -322,8 +326,73 @@ function draft(bp: Blueprint, id: string | undefined): Module | { error: string 
   return m;
 }
 
+/** Fields `af module set` leaves to other commands: renames touch every reference, status goes through approve/reopen */
+const MANAGED_FIELDS: Record<string, string> = {
+  id: "renaming changes every reference to it; add a new module and move the contract instead",
+  status: "use `af approve` or `af reopen`",
+  approvedAt: "set by `af approve`",
+  approvedHash: "set by `af approve`",
+};
+
+/** One module as JSON: what an edit needs, without reading the whole blueprint */
+async function moduleShow() {
+  const { bp } = await ctx();
+  const m = requireModule(bp, args[1]);
+  out(JSON.stringify(m, null, 2));
+}
+
+/**
+ * Change one field of a module (`af module set <id> <field> <json>`), or replace the module with the
+ * contents of a file (`--file`, typically an edited `af module show`). Validated like the add commands;
+ * a change to an approved module's contract needs `af reopen` first.
+ */
+const moduleSet = () =>
+  edit(
+    "set <id> <field> <json|text>  |  set <id> --file <module.json>",
+    (bp, [id, field, ...rest]) => {
+      const file = take("--file");
+      const m = getModule(bp, id ?? "");
+      if (!m || m.external) return { error: id ? `Unknown module "${id}"${m?.external ? " (it belongs to another subsystem)" : ""}` : "Module id required" };
+      const before = { ...m };
+      let next: Module;
+      if (file) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(readFileSync(file, "utf8"));
+        } catch (e) {
+          return { error: `${file}: ${(e as Error).message}` };
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: `${file} must hold one module object` };
+        next = parsed as Module;
+        for (const f of Object.keys(MANAGED_FIELDS))
+          if (JSON.stringify((next as Record<string, unknown>)[f]) !== JSON.stringify((m as Record<string, unknown>)[f]))
+            return { error: `"${f}" can't change here: ${MANAGED_FIELDS[f]}` };
+      } else {
+        if (!field || !rest.length) return { error: "Usage: af module set <id> <field> <json|text>  (null removes the field)  |  af module set <id> --file <module.json>" };
+        if (MANAGED_FIELDS[field]) return { error: `"${field}" can't be set here: ${MANAGED_FIELDS[field]}` };
+        const raw = rest.join(" ");
+        let value: unknown;
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          value = raw; // plain text, e.g. a responsibility
+        }
+        next = { ...m } as Module;
+        if (value === null) delete (next as Record<string, unknown>)[field];
+        else (next as Record<string, unknown>)[field] = value;
+      }
+      // an approved contract only changes through reopen (which records the reason); other fields may change
+      if (m.status === "approved" && contractHash(next) !== contractHash(before))
+        return { error: `[${m.id}] is approved and this changes its contract. Run \`af reopen ${m.id} --reason "…"\` first.` };
+      bp.modules[bp.modules.indexOf(m)] = next;
+      return file ? `Replaced module ${m.id} from ${file}` : `Set ${m.id}.${field}`;
+    },
+    "set",
+  );
+
 const editCommands: Record<string, () => Promise<void>> = {
   module: () =>
+    args[0] === "show" ? moduleShow() : args[0] === "set" ? moduleSet() :
     edit('add <id> --layer L --resp "…" [--kind K] [--deps a,b] [--implements port]', (bp, [id]) => {
       const layer = take("--layer");
       const responsibility = take("--resp");
